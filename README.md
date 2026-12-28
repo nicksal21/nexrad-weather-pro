@@ -6,7 +6,9 @@
 
 This contains everything you need to run your app locally.
 
-View your app in AI Studio: https://ai.studio/apps/5e1d4b25-2a39-4cef-8880-671acc9fc76a
+Live app: https://nexrad-weather-pro.onrender.com
+
+AI Studio version: https://nexrad-weather-pro.ai.studio
 
 ## Run Locally
 
