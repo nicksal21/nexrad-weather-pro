@@ -482,8 +482,8 @@ Please provide a detailed meteorological analysis including:
     } catch (err: any) {
       console.error('Search Error:', err);
       const status = err.response?.status;
-      if (status === 502 || status === 504) {
-        setError('Radar processing timed out on the server. Try again in a moment, or search by station ID (e.g. KINX).');
+      if (status === 502 || status === 503 || status === 504) {
+        setError('The radar server stopped responding before it finished. It restarts by itself, so wait a minute and try again.');
       } else {
         setError(err.response?.data?.error || err.message || 'An unexpected error occurred.');
       }

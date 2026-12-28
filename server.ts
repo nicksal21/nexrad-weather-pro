@@ -1,7 +1,6 @@
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import axios from 'axios';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
@@ -23,7 +22,7 @@ const PORT = Number(process.env.PORT) || 3000;
 const RADAR_IMAGE_SIZE = Number(process.env.RADAR_IMAGE_SIZE) || (isLowMemoryMode ? 384 : 2048);
 const RADAR_MAX_FRAMES = Number(process.env.RADAR_MAX_FRAMES) || (isLowMemoryMode ? 1 : 10);
 const RADAR_DOWNLOAD_TIMEOUT_MS = Number(process.env.RADAR_DOWNLOAD_TIMEOUT_MS) || 45000;
-const RADAR_MAX_FILE_BYTES = Number(process.env.RADAR_MAX_FILE_BYTES) || (isLowMemoryMode ? 12 * 1024 * 1024 : 100 * 1024 * 1024);
+const RADAR_MAX_FILE_BYTES = Number(process.env.RADAR_MAX_FILE_BYTES) || (isLowMemoryMode ? 40 * 1024 * 1024 : 100 * 1024 * 1024);
 const RADAR_RADIAL_STRIDE = Number(process.env.RADAR_RADIAL_STRIDE) || (isLowMemoryMode ? 2 : 1);
 const RADAR_INCLUDE_SPECTRAL_WIDTH = process.env.RADAR_INCLUDE_SPECTRAL_WIDTH !== undefined
   ? process.env.RADAR_INCLUDE_SPECTRAL_WIDTH === 'true'
@@ -280,33 +279,6 @@ async function generateRadarImage(
   return image.png().toBuffer();
 }
 
-function pickSingleElevation(nexradData: Level2Radar, elevNums: number[]): number {
-  let best = elevNums[0];
-  let bestCount = 0;
-
-  for (const elevNum of elevNums) {
-    const radials = nexradData.data[elevNum];
-    if (!radials?.length) continue;
-
-    let hasReflect = false;
-    let hasVelocity = false;
-    let hasSpectrum = false;
-    for (const radial of radials) {
-      if (radial.record.reflect) hasReflect = true;
-      if (radial.record.velocity) hasVelocity = true;
-      if (radial.record.spectrum) hasSpectrum = true;
-      if (hasReflect && hasVelocity && hasSpectrum) break;
-    }
-
-    if (hasReflect && hasVelocity && hasSpectrum && radials.length > bestCount) {
-      best = elevNum;
-      bestCount = radials.length;
-    }
-  }
-
-  return best;
-}
-
 function slimRadial(record: any) {
   const slim: any = { azimuth: record.azimuth };
   for (const type of ['reflect', 'velocity', 'spectrum'] as const) {
@@ -319,6 +291,91 @@ function slimRadial(record: any) {
     }
   }
   return slim;
+}
+
+const ARCHIVE_HEADER_BYTES = 24;
+
+// A Level II archive is a 24-byte header, then bzip2 blocks that each start with a 4-byte length.
+function* archiveBlocks(archive: Buffer) {
+  let pos = ARCHIVE_HEADER_BYTES;
+  while (pos + 4 <= archive.length) {
+    const end = pos + 4 + Math.abs(archive.readInt32BE(pos));
+    if (end > archive.length) return; // incomplete final block
+    yield archive.subarray(pos, end);
+    pos = end;
+  }
+}
+
+// Reads blocks only until the first sweep with reflectivity, velocity and spectrum width is
+// complete. Sweeps run from the lowest tilt up, so that is the one we draw. Parsing the whole
+// archive at once needs several hundred MB and crashes a 512 MB server.
+function readLowestSweep(archive: Buffer) {
+  const isBlockCompressed = archive.toString('latin1', ARCHIVE_HEADER_BYTES + 4, ARCHIVE_HEADER_BYTES + 7) === 'BZh';
+  if (!isBlockCompressed) return readLowestTilt(archive); // older archives can't be read in blocks
+
+  let sweep: { elevNum: number; angle: number; mseconds: number; radials: any[]; types: Set<string> } | null = null;
+  const isUsable = () => sweep !== null && sweep.types.size === 3;
+
+  scan: for (const block of archiveBlocks(archive)) {
+    const parsed = new Level2Radar(block, { logger: false });
+
+    for (const elevNum of parsed.listElevations()) {
+      if (sweep?.elevNum !== elevNum) {
+        if (isUsable()) break scan;
+        sweep = { elevNum, angle: 0, mseconds: 0, radials: [], types: new Set() };
+      }
+      for (const { record } of parsed.data[elevNum] as any[]) {
+        if (sweep!.radials.length === 0) {
+          sweep!.angle = Math.round(record.elevation_angle * 10) / 10;
+          sweep!.mseconds = record.mseconds;
+        }
+        const radial = slimRadial(record);
+        for (const type of ['reflect', 'velocity', 'spectrum']) {
+          if (radial[type]) sweep!.types.add(type);
+        }
+        sweep!.radials.push(radial);
+      }
+    }
+  }
+
+  if (!isUsable()) return null;
+  return {
+    ...sweep!,
+    radials: sweep!.radials.filter((_, index) => index % RADAR_RADIAL_STRIDE === 0),
+    timestamp: archive.readUInt32BE(12) * 86400000 + sweep!.mseconds,
+  };
+}
+
+// Full-quality mode: every sweep at the lowest tilt that has all three data types.
+function readLowestTilt(archive: Buffer) {
+  const nexradData = new Level2Radar(archive);
+  const elevGroups = new Map<number, number[]>();
+  for (const elevNum of nexradData.listElevations()) {
+    const radials = nexradData.data[elevNum];
+    if (!radials || radials.length === 0) continue;
+    const angle = Math.round(radials[0].record.elevation_angle * 10) / 10;
+    if (!elevGroups.has(angle)) elevGroups.set(angle, []);
+    elevGroups.get(angle)!.push(elevNum);
+  }
+
+  for (const [angle, elevNums] of Array.from(elevGroups.entries()).sort((a, b) => a[0] - b[0])) {
+    const radials = elevNums.flatMap((e) => nexradData.data[e].map((r: any) => r.record));
+    if (['reflect', 'velocity', 'spectrum'].every((type) => radials.some((r: any) => r[type]))) {
+      const timestamp = nexradData.header.modified_julian_date * 86400000 + (radials[0].mseconds ?? 0);
+      return { angle, radials, timestamp };
+    }
+  }
+  return null;
+}
+
+async function listScans(stationId: string, date: Date): Promise<any[]> {
+  const [year, month, day] = date.toISOString().slice(0, 10).split('-');
+  const s3Url = `https://unidata-nexrad-level2.s3.amazonaws.com/?list-type=2&prefix=${year}/${month}/${day}/${stationId}/`;
+  console.log(`[DEBUG] Listing S3 files: ${s3Url}`);
+  const listResponse = await axios.get(s3Url);
+  const contents = new XMLParser().parse(listResponse.data).ListBucketResult?.Contents;
+  if (!contents) return [];
+  return Array.isArray(contents) ? contents : [contents];
 }
 
 function selectProcessableFiles(contents: any[]) {
@@ -346,90 +403,15 @@ async function processNexradFile(fileKey: string, fileSize: number | undefined, 
     ...(isLowMemoryMode ? { maxContentLength: RADAR_MAX_FILE_BYTES } : {}),
   });
 
-  let nexradData: Level2Radar;
-  try {
-    nexradData = new Level2Radar(fileResponse.data);
-  } finally {
-    (fileResponse as any).data = null;
-  }
-
-  const elevations = nexradData.listElevations();
-  const elevGroups = new Map<number, number[]>();
-
-  for (const elevNum of elevations) {
-    const radials = nexradData.data[elevNum];
-    if (!radials || radials.length === 0) continue;
-    const angle = Math.round(radials[0].record.elevation_angle * 10) / 10;
-    if (!elevGroups.has(angle)) elevGroups.set(angle, []);
-    elevGroups.get(angle)!.push(elevNum);
-  }
-
-  let targetElevNums: number[] = [];
-  let minElevAngle = 999;
-
-  for (const [angle, elevNums] of Array.from(elevGroups.entries()).sort((a, b) => a[0] - b[0])) {
-    let hasReflect = false;
-    let hasVelocity = false;
-    let hasSpectrum = false;
-
-    for (const e of elevNums) {
-      const rds = nexradData.data[e];
-      if (!rds) continue;
-      for (const r of rds) {
-        if (r.record.reflect) hasReflect = true;
-        if (r.record.velocity) hasVelocity = true;
-        if (r.record.spectrum) hasSpectrum = true;
-        if (hasReflect && hasVelocity && hasSpectrum) break;
-      }
-      if (hasReflect && hasVelocity && hasSpectrum) break;
-    }
-
-    if (hasReflect && hasVelocity && hasSpectrum) {
-      minElevAngle = angle;
-      targetElevNums = elevNums;
-      break;
-    }
-  }
-
-  if (targetElevNums.length === 0) {
+  const archive: Buffer = fileResponse.data;
+  const scan = isLowMemoryMode ? readLowestSweep(archive) : readLowestTilt(archive);
+  if (!scan || scan.radials.length === 0) {
     console.log(`[DEBUG] No elevation found with all three data types in file ${fileKey}. Skipping.`);
     return null;
   }
 
-  const elevNum = isLowMemoryMode ? pickSingleElevation(nexradData, targetElevNums) : targetElevNums[0];
-  let radialsAtElev: any[];
-  let timestamp: number;
-
-  if (isLowMemoryMode) {
-    const rawRadials = nexradData.data[elevNum] ?? [];
-    timestamp = new Date(
-      nexradData.header.modified_julian_date * 86400000 + (rawRadials[0]?.record?.mseconds ?? 0)
-    ).getTime();
-    radialsAtElev = rawRadials
-      .map((r: any, index: number) => ({ record: r.record, index }))
-      .filter(({ index }) => index % RADAR_RADIAL_STRIDE === 0)
-      .map(({ record }) => slimRadial(record));
-  } else {
-    radialsAtElev = [];
-    for (const e of targetElevNums) {
-      const rds = nexradData.data[e];
-      if (rds) radialsAtElev.push(...rds.map((r: any) => r.record));
-    }
-    timestamp = new Date(
-      nexradData.header.modified_julian_date * 86400000 + (radialsAtElev[0]?.mseconds ?? 0)
-    ).getTime();
-  }
-
-  // Release the full parsed archive before image generation.
-  nexradData = null as any;
-
-  if (radialsAtElev.length === 0) return null;
-
-  console.log(
-    isLowMemoryMode
-      ? `[DEBUG] Using elevation ${minElevAngle} deg (scan ${elevNum}, ${radialsAtElev.length} radials, stride ${RADAR_RADIAL_STRIDE})`
-      : `[DEBUG] Lowest elevation angle with all data: ${minElevAngle} deg (Elevations: ${targetElevNums.join(', ')}, ${radialsAtElev.length} radials)`
-  );
+  const { radials: radialsAtElev, angle: minElevAngle, timestamp } = scan;
+  console.log(`[DEBUG] Using elevation ${minElevAngle} deg (${radialsAtElev.length} radials)`);
 
   const rangeKm = 250;
 
@@ -537,23 +519,16 @@ app.post('/api/radar/process', async (req, res) => {
   if (!stationId) return res.status(400).json({ error: 'Station ID required' });
 
   const stationIdUpper = stationId.toUpperCase();
-  const now = new Date();
-  const year = now.getUTCFullYear();
-  const month = String(now.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(now.getUTCDate()).padStart(2, '0');
-  
-  const prefix = `${year}/${month}/${day}/${stationIdUpper}/`;
-  const s3Url = `https://unidata-nexrad-level2.s3.amazonaws.com/?list-type=2&prefix=${prefix}`;
 
   try {
-    console.log(`[DEBUG] Listing S3 files: ${s3Url}`);
-    const listResponse = await axios.get(s3Url);
-    const parser = new XMLParser();
-    const xmlData = parser.parse(listResponse.data);
-    
-    let contents = xmlData.ListBucketResult.Contents;
-    if (!contents) throw new Error('No files found for today');
-    if (!Array.isArray(contents)) contents = [contents];
+    const now = new Date();
+    let contents = await listScans(stationIdUpper, now);
+    if (contents.length < RADAR_MAX_FRAMES) {
+      // Archives are grouped by UTC day, so just after midnight UTC the latest scans are under yesterday.
+      const yesterday = new Date(now.getTime() - 86400000);
+      contents = contents.concat(await listScans(stationIdUpper, yesterday));
+    }
+    if (contents.length === 0) throw new Error(`No recent scans found for ${stationIdUpper}`);
 
     // Filter and sort by key (timestamp is in filename)
     const files = selectProcessableFiles(contents);
@@ -611,6 +586,8 @@ app.post('/api/radar/process', async (req, res) => {
 
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
+    // Development only: loading Vite in production costs memory the server needs for radar data.
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -629,7 +606,7 @@ async function startServer() {
     console.log(`Radar settings: size=${RADAR_IMAGE_SIZE}, maxFrames=${RADAR_MAX_FRAMES}, spectralWidth=${RADAR_INCLUDE_SPECTRAL_WIDTH}, mapOverlays=${RADAR_INCLUDE_MAP_OVERLAYS}, maxFileMB=${Math.round(RADAR_MAX_FILE_BYTES / (1024 * 1024))}, radialStride=${RADAR_RADIAL_STRIDE}`);
     if (isLowMemoryMode) {
       const heapMb = Math.round((process.memoryUsage().heapTotal) / (1024 * 1024));
-      console.log(`Node heap total: ${heapMb}MB (set NODE_OPTIONS=--max-old-space-size=448 on Render if OOM persists)`);
+      console.log(`Node heap total: ${heapMb}MB (set NODE_OPTIONS=--max-old-space-size=320 on Render if OOM persists)`);
     }
   });
 }
