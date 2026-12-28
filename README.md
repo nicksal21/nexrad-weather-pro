@@ -32,6 +32,8 @@ Also set this environment variable on Render (or use the included `render.yaml`)
 NODE_OPTIONS=--max-old-space-size=320
 ```
 
+For the background map, set `VITE_CARTO_KEY` to a free key from [CARTO](https://carto.com/basemaps/apikey). The key is read when the app is built, so redeploy after changing it.
+
 **Important:** Do not use `npx tsx server.ts` as the start command — it skips the heap limit and production defaults from `npm start`.
 
 Render automatically sets `RENDER=true`, which enables low-memory radar processing (smaller images, fewer frames, file-size limits). Local runs via `npm run dev` or `npm start` use full-quality settings (2048px images, up to 10 frames, all spectral-width layers, and map overlays for AI analysis).
