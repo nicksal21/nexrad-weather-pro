@@ -185,9 +185,12 @@ function RadarMap({ data, mode, layerType, mapTheme, resetCounter }: RadarMapPro
     [data.stationCoords[0] + 5, data.stationCoords[1] + 5]
   ];
 
-  const tileUrl = mapTheme === 'dark' 
-    ? "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-    : "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png";
+  // CARTO stamps "API key required" on tiles requested without a key, so with no key we
+  // leave the background map out and show the radar alone.
+  const cartoKey = import.meta.env.VITE_CARTO_KEY?.trim();
+  const tileUrl = cartoKey
+    ? `https://basemaps.cartocdn.com/rastertiles/${mapTheme}_all/{z}/{x}/{y}{r}.png?key=${encodeURIComponent(cartoKey)}`
+    : null;
 
   return (
     <div className="w-full h-full flex flex-col">
@@ -288,10 +291,12 @@ function RadarMap({ data, mode, layerType, mapTheme, resetCounter }: RadarMapPro
           minZoom={7}
           maxZoom={12}
         >
-          <TileLayer
-            url={tileUrl}
-            attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
-          />
+          {tileUrl && (
+            <TileLayer
+              url={tileUrl}
+              attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>'
+            />
+          )}
           <MapController center={data.stationCoords} bounds={maxBounds} resetCounter={resetCounter} />
           
           {currentFrame && currentFrame[layerType] && (
