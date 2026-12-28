@@ -29,7 +29,7 @@ View your app in AI Studio: https://ai.studio/apps/5e1d4b25-2a39-4cef-8880-671ac
 Also set this environment variable on Render (or use the included `render.yaml`):
 
 ```
-NODE_OPTIONS=--max-old-space-size=448
+NODE_OPTIONS=--max-old-space-size=320
 ```
 
 **Important:** Do not use `npx tsx server.ts` as the start command — it skips the heap limit and production defaults from `npm start`.
