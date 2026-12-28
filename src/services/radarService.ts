@@ -42,3 +42,28 @@ export const processRadarData = async (stationId: string) => {
   const response = await axios.post('/api/radar/process', { stationId }, { timeout: 120000 });
   return response.data;
 };
+
+export interface GeocodeResult {
+  lat: number;
+  lon: number;
+  resolvedName: string;
+}
+
+export const geocodeLocation = async (location: string): Promise<GeocodeResult> => {
+  const response = await axios.post('/api/geocode', { location });
+  return response.data;
+};
+
+export interface AnalyzeRadarPayload {
+  stationName: string;
+  stationId: string;
+  resolvedName: string;
+  bounds: [[number, number], [number, number]];
+  reflectivityImage: string;
+  velocityImage?: string;
+}
+
+export const analyzeRadarData = async (payload: AnalyzeRadarPayload): Promise<string> => {
+  const response = await axios.post('/api/radar/analyze', payload, { timeout: 120000 });
+  return response.data.analysis;
+};

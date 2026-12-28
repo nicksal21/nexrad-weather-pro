@@ -1,22 +1,19 @@
-import React, { useState, useEffect, useMemo } from 'react';
-import { Type } from "@google/genai";
-import { Search, Wind, CloudRain, MapPin, Loader2, Play, Pause, FastForward, Rewind, Info, AlertTriangle, ChevronLeft, ChevronRight, Layers } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Search, Wind, CloudRain, Loader2, Play, Pause, FastForward, Rewind, Info, AlertTriangle, ChevronLeft, ChevronRight, Layers } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import ReactMarkdown from 'react-markdown';
 import { MapContainer, TileLayer, ImageOverlay, Marker, useMap } from 'react-leaflet';
 import L from 'leaflet';
-import { getNearestStation, processRadarData, RadarData, RadarFrame } from './services/radarService';
+import { getNearestStation, processRadarData, geocodeLocation, analyzeRadarData, RadarData } from './services/radarService';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { NEXRAD_STATIONS } from './stations';
-import { ApiKeySettings } from '@/components/ApiKeySettings';
-import { createGeminiClient, getEffectiveApiKey } from '@/lib/geminiApiKey';
 
 const stationMap = new Map();
 NEXRAD_STATIONS.forEach(s => {
@@ -57,14 +54,6 @@ function MapController({ center, bounds, resetCounter }: { center: [number, numb
   return null;
 }
 
-const toDMS = (deg: number, isLat: boolean) => {
-  const absolute = Math.abs(deg);
-  const d = Math.floor(absolute);
-  const m = Math.floor((absolute - d) * 60);
-  const s = Math.round((absolute - d - m / 60) * 3600);
-  const direction = deg >= 0 ? (isLat ? 'N' : 'E') : (isLat ? 'S' : 'W');
-  return `${d}°${m}'${s}" ${direction}`;
-};
 
 const REF_SCALE = [
   { dbz: -30, color: '#A5A5A500' },
@@ -330,7 +319,6 @@ export default function App() {
   const [layerType, setLayerType] = useState<'reflectivity' | 'velocity' | 'spectralWidth'>('reflectivity');
   const [mapTheme, setMapTheme] = useState<'dark' | 'light'>('dark');
   const [resetCounter, setResetCounter] = useState(0);
-  const [hasApiKey, setHasApiKey] = useState(!!getEffectiveApiKey());
 
   const handleSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -344,9 +332,6 @@ export default function App() {
     setResolvedLocation(null);
 
     try {
-      const apiKey = getEffectiveApiKey();
-      const ai = createGeminiClient(apiKey);
-
       let lat: number, lon: number, resolvedName: string;
       let currentStation: any = null;
 
@@ -367,29 +352,7 @@ export default function App() {
         };
         setStationInfo(currentStation);
       } else {
-        if (!ai) {
-          throw new Error(
-            'A Gemini API key is required to search by city or zip. Enter your key above, or use a NEXRAD station ID (e.g. KINX).'
-          );
-        }
-
-        const locationResponse = await ai.models.generateContent({
-          model: "gemini-3-flash-preview",
-          contents: `Find the latitude and longitude for the following location: "${location}". Return the result as JSON with keys: lat, lon, resolvedName.`,
-          config: {
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                lat: { type: Type.NUMBER },
-                lon: { type: Type.NUMBER },
-                resolvedName: { type: Type.STRING }
-              },
-              required: ["lat", "lon", "resolvedName"]
-            }
-          }
-        });
-        const parsed = JSON.parse(locationResponse.text);
+        const parsed = await geocodeLocation(location.trim());
         lat = parsed.lat;
         lon = parsed.lon;
         resolvedName = parsed.resolvedName;
@@ -406,82 +369,25 @@ export default function App() {
       const radarResult = await processRadarData(stationId);
       setRadarData(radarResult);
 
-      if (radarResult.frames.length > 0 && !ai) {
-        setAnalysis(
-          'Radar data loaded successfully. Add your Gemini API key above to enable AI-powered meteorological analysis.'
-        );
-      }
-
-      // Analyze with Gemini
-      if (radarResult.frames.length > 0 && ai) {
+      // Analyze via server-side Gemini endpoint
+      if (radarResult.frames.length > 0) {
         const latestFrame = radarResult.frames[radarResult.frames.length - 1];
-        const nwLat = latestFrame.bounds[1][0];
-        const nwLon = latestFrame.bounds[0][1];
-        const seLat = latestFrame.bounds[0][0];
-        const seLon = latestFrame.bounds[1][1];
-
-        const prompt = `Analyze this NEXRAD Level II radar data.
-Station: ${radarResult.stationName} (${radarResult.stationId})
-User Location: ${resolvedName}
-Bounds: NW: ${toDMS(nwLat, true)} ${toDMS(nwLon, false)}, SE: ${toDMS(seLat, true)} ${toDMS(seLon, false)}
-
-I am providing the latest 0.5-degree reflectivity and velocity frames. The images have a light-mode map layer for geographic context.
-The red crosshair indicates the radar station location.
-
-Please provide a detailed meteorological analysis including:
-1. Significant precipitation patterns (intensity, movement).
-2. Velocity signatures (rotation, wind shear, divergence/convergence).
-3. Any severe weather indicators (hook echoes, TVS, bow echoes).
-4. Local impacts based on the geographic context provided by the map overlay.`;
-
-        const contents: any[] = [
-          { text: prompt },
-          {
-            inlineData: {
-              mimeType: "image/png",
-              data: (latestFrame.reflectivityMap || latestFrame.reflectivity).split(',')[1]
-            }
-          }
-        ];
-
-        if (latestFrame.velocityMap || latestFrame.velocity) {
-          contents.push({
-            inlineData: {
-              mimeType: "image/png",
-              data: (latestFrame.velocityMap || latestFrame.velocity).split(',')[1]
-            }
-          });
-        }
-
         try {
-          const response = await ai.models.generateContent({
-            model: "gemini-3-flash-preview",
-            contents: {
-              parts: [
-                { text: prompt },
-                {
-                  inlineData: {
-                    mimeType: "image/png",
-                    data: (latestFrame.reflectivityMap || latestFrame.reflectivity).split(',')[1]
-                  }
-                },
-                ...(latestFrame.velocityMap || latestFrame.velocity ? [{
-                  inlineData: {
-                    mimeType: "image/png",
-                    data: (latestFrame.velocityMap || latestFrame.velocity).split(',')[1]
-                  }
-                }] : [])
-              ]
-            }
+          const analysisText = await analyzeRadarData({
+            stationName: radarResult.stationName,
+            stationId: radarResult.stationId,
+            resolvedName,
+            bounds: latestFrame.bounds,
+            reflectivityImage: latestFrame.reflectivityMap || latestFrame.reflectivity,
+            velocityImage: latestFrame.velocityMap || latestFrame.velocity || undefined,
           });
-          setAnalysis(response.text);
+          setAnalysis(analysisText);
         } catch (aiErr: any) {
-          console.error('Gemini Error:', aiErr);
-          if (aiErr.message?.includes('tokens') || aiErr.message?.includes('rate limit')) {
-            setAnalysis("Analysis could not be provided at this time due to rate limits or token constraints.");
-          } else {
-            setAnalysis("Meteorological analysis is currently unavailable. Please try again later.");
-          }
+          console.error('Analysis Error:', aiErr);
+          setAnalysis(
+            aiErr.response?.data?.error ||
+              'Meteorological analysis is currently unavailable. Please try again later.'
+          );
         }
       }
     } catch (err: any) {
@@ -529,7 +435,6 @@ Please provide a detailed meteorological analysis including:
           </form>
         </div>
 
-        <ApiKeySettings onKeyChange={setHasApiKey} />
       </header>
 
       <main className="p-6 max-w-7xl mx-auto">
@@ -547,14 +452,8 @@ Please provide a detailed meteorological analysis including:
               </div>
               <h2 className="text-2xl font-bold uppercase tracking-tight mb-2">Ready for Analysis</h2>
               <p className="text-sm font-mono opacity-60 max-w-md">
-                Enter a US location to fetch real-time NEXRAD Level II data and generate AI-powered storm tracking insights.
-                Add your Gemini API key above to enable geocoding and AI analysis.
+                Enter a US location or NEXRAD station ID (e.g. KINX) to fetch real-time Level II radar data and generate AI-powered storm tracking insights.
               </p>
-              {!hasApiKey && (
-                <p className="text-xs font-mono text-amber-800 bg-amber-50 border border-amber-200 px-4 py-2 mt-4 max-w-md">
-                  No API key configured. Station IDs (e.g. KINX) work without a key; city and zip searches require one.
-                </p>
-              )}
             </motion.div>
           )}
 

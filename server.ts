@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
@@ -8,6 +9,7 @@ import { dirname } from 'path';
 import { XMLParser } from 'fast-xml-parser';
 import { Level2Radar } from 'nexrad-level-2-data';
 import sharp from 'sharp';
+import { GoogleGenAI } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -32,7 +34,34 @@ const RADAR_INCLUDE_MAP_OVERLAYS = process.env.RADAR_INCLUDE_MAP_OVERLAYS !== un
   : !isLowMemoryMode;
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '25mb' }));
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function toDMS(deg: number, isLat: boolean) {
+  const absolute = Math.abs(deg);
+  const d = Math.floor(absolute);
+  const m = Math.floor((absolute - d) * 60);
+  const s = Math.round((absolute - d - m / 60) * 3600);
+  const direction = deg >= 0 ? (isLat ? 'N' : 'E') : (isLat ? 'S' : 'W');
+  return `${d}°${m}'${s}" ${direction}`;
+}
+
+function extractPngBase64(dataUrl: unknown): string | null {
+  if (typeof dataUrl !== 'string' || !dataUrl.trim()) return null;
+  const trimmed = dataUrl.trim();
+  const prefix = 'data:image/png;base64,';
+  const base64 = trimmed.startsWith(prefix) ? trimmed.slice(prefix.length) : trimmed;
+  if (!base64 || !/^[A-Za-z0-9+/=]+$/.test(base64)) return null;
+  return base64;
+}
 
 // Temporary directory for processing
 const TEMP_DIR = path.join(__dirname, 'temp');
@@ -519,11 +548,173 @@ app.get('/api/radar/station', async (req, res) => {
   }
 });
 
+app.post('/api/geocode', async (req, res) => {
+  const { location } = req.body ?? {};
+  if (typeof location !== 'string' || !location.trim() || location.trim().length > 200) {
+    return res.status(400).json({ error: 'Please enter a valid location query.' });
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    return res.status(503).json({
+      error: 'Gemini API key is not configured. Check Settings > Secrets, or search by NEXRAD station ID (e.g. KINX).',
+    });
+  }
+
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: `Find the latitude and longitude for the following location: "${location.trim()}". Return the result as JSON with keys: lat, lon, resolvedName.`,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            lat: { type: 'number' },
+            lon: { type: 'number' },
+            resolvedName: { type: 'string' },
+          },
+          required: ['lat', 'lon', 'resolvedName'],
+        },
+      },
+    });
+
+    const jsonStr = interaction.output_text?.trim();
+    if (!jsonStr) {
+      return res.status(502).json({ error: 'Unable to resolve coordinates for that location.' });
+    }
+
+    const parsed = JSON.parse(jsonStr);
+    if (
+      typeof parsed.lat !== 'number' ||
+      !Number.isFinite(parsed.lat) ||
+      typeof parsed.lon !== 'number' ||
+      !Number.isFinite(parsed.lon) ||
+      typeof parsed.resolvedName !== 'string' ||
+      !parsed.resolvedName.trim()
+    ) {
+      return res.status(502).json({ error: 'Invalid location response from geocoding service.' });
+    }
+
+    return res.json({
+      lat: parsed.lat,
+      lon: parsed.lon,
+      resolvedName: parsed.resolvedName.trim(),
+    });
+  } catch (error: any) {
+    console.error('[ERROR] Geocode failed:', error?.message || error);
+    const status = typeof error?.status === 'number' ? error.status : 500;
+    if (status === 429) {
+      return res.status(429).json({ error: 'Rate limit reached while resolving location. Please try again shortly.' });
+    }
+    return res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: error?.message || 'Failed to resolve location.',
+    });
+  }
+});
+
+app.post('/api/radar/analyze', async (req, res) => {
+  const { stationName, stationId, resolvedName, bounds, reflectivityImage, velocityImage } = req.body ?? {};
+
+  if (typeof stationName !== 'string' || typeof stationId !== 'string' || typeof resolvedName !== 'string') {
+    return res.status(400).json({ error: 'Station details and location name are required.' });
+  }
+
+  const validBounds =
+    Array.isArray(bounds) &&
+    bounds.length === 2 &&
+    Array.isArray(bounds[0]) &&
+    bounds[0].length === 2 &&
+    Array.isArray(bounds[1]) &&
+    bounds[1].length === 2 &&
+    bounds.every((pair: unknown[]) => pair.every((n) => typeof n === 'number' && Number.isFinite(n)));
+
+  if (!validBounds) {
+    return res.status(400).json({ error: 'Valid geographic bounds are required.' });
+  }
+
+  const refBase64 = extractPngBase64(reflectivityImage);
+  if (!refBase64) {
+    return res.status(400).json({ error: 'Valid PNG reflectivity image is required.' });
+  }
+
+  const velBase64 = velocityImage ? extractPngBase64(velocityImage) : null;
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    return res.status(503).json({
+      error: 'Meteorological analysis requires a Gemini API key configured in Settings > Secrets.',
+    });
+  }
+
+  const nwLat = bounds[1][0];
+  const nwLon = bounds[0][1];
+  const seLat = bounds[0][0];
+  const seLon = bounds[1][1];
+
+  const prompt = `Analyze this NEXRAD Level II radar data.
+Station: ${stationName} (${stationId})
+User Location: ${resolvedName}
+Bounds: NW: ${toDMS(nwLat, true)} ${toDMS(nwLon, false)}, SE: ${toDMS(seLat, true)} ${toDMS(seLon, false)}
+
+I am providing the latest 0.5-degree reflectivity and velocity frames. The images have a light-mode map layer for geographic context.
+The red crosshair indicates the radar station location.
+
+Please provide a detailed meteorological analysis including:
+1. Significant precipitation patterns (intensity, movement).
+2. Velocity signatures (rotation, wind shear, divergence/convergence).
+3. Any severe weather indicators (hook echoes, TVS, bow echoes).
+4. Local impacts based on the geographic context provided by the map overlay.`;
+
+  const input: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image'; mime_type: 'image/png'; data: string }
+  > = [
+    { type: 'text', text: prompt },
+    { type: 'image', mime_type: 'image/png', data: refBase64 },
+  ];
+
+  if (velBase64) {
+    input.push({ type: 'image', mime_type: 'image/png', data: velBase64 });
+  }
+
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input,
+      store: false,
+    });
+
+    const text = interaction.output_text?.trim();
+    if (!text) {
+      return res.status(502).json({ error: 'No analysis was returned for this radar scan.' });
+    }
+
+    return res.json({ analysis: text });
+  } catch (error: any) {
+    console.error('[ERROR] Gemini analysis failed:', error?.message || error);
+    const message = error?.message || '';
+    const status = typeof error?.status === 'number' ? error.status : 500;
+    if (status === 429 || message.includes('tokens') || message.includes('rate limit')) {
+      return res.status(429).json({
+        error: 'Analysis could not be provided at this time due to rate limits or token constraints.',
+      });
+    }
+    return res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: 'Meteorological analysis is currently unavailable. Please try again later.',
+    });
+  }
+});
+
 app.post('/api/radar/process', async (req, res) => {
   const { stationId } = req.body;
-  if (!stationId) return res.status(400).json({ error: 'Station ID required' });
+  if (typeof stationId !== 'string' || !/^[A-Za-z0-9]{3,5}$/.test(stationId.trim())) {
+    return res.status(400).json({ error: 'Valid station ID required' });
+  }
 
-  const stationIdUpper = stationId.toUpperCase();
+  const stationIdUpper = stationId.trim().toUpperCase();
 
   try {
     const now = new Date();
