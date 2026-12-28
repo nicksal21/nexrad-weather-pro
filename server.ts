@@ -295,6 +295,11 @@ function slimRadial(record: any) {
 
 const ARCHIVE_HEADER_BYTES = 24;
 
+// Level II dates count January 1, 1970 as day 1, not day 0.
+function scanTime(day: number, mseconds: number) {
+  return (day - 1) * 86400000 + mseconds;
+}
+
 // A Level II archive is a 24-byte header, then bzip2 blocks that each start with a 4-byte length.
 function* archiveBlocks(archive: Buffer) {
   let pos = ARCHIVE_HEADER_BYTES;
@@ -342,7 +347,7 @@ function readLowestSweep(archive: Buffer) {
   return {
     ...sweep!,
     radials: sweep!.radials.filter((_, index) => index % RADAR_RADIAL_STRIDE === 0),
-    timestamp: archive.readUInt32BE(12) * 86400000 + sweep!.mseconds,
+    timestamp: scanTime(archive.readUInt32BE(12), sweep!.mseconds),
   };
 }
 
@@ -361,7 +366,7 @@ function readLowestTilt(archive: Buffer) {
   for (const [angle, elevNums] of Array.from(elevGroups.entries()).sort((a, b) => a[0] - b[0])) {
     const radials = elevNums.flatMap((e) => nexradData.data[e].map((r: any) => r.record));
     if (['reflect', 'velocity', 'spectrum'].every((type) => radials.some((r: any) => r[type]))) {
-      const timestamp = nexradData.header.modified_julian_date * 86400000 + (radials[0].mseconds ?? 0);
+      const timestamp = scanTime(nexradData.header.modified_julian_date, radials[0].mseconds ?? 0);
       return { angle, radials, timestamp };
     }
   }
