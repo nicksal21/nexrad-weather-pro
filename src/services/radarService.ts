@@ -1,4 +1,6 @@
 import axios from 'axios';
+import { getStoredApiKey } from '@/lib/geminiApiKey';
+import type { SweepSummary } from '../analysis';
 
 export interface RadarStation {
   id: string;
@@ -18,6 +20,7 @@ export interface RadarFrame {
   spectralWidth: string;
   reflectivityMap?: string;
   velocityMap?: string;
+  summary: SweepSummary;
   bounds: [[number, number], [number, number]];
   elevation: number;
   timestamp: string;
@@ -43,6 +46,11 @@ export const processRadarData = async (stationId: string) => {
   return response.data;
 };
 
+const geminiHeaders = () => {
+  const key = getStoredApiKey();
+  return key ? { 'x-gemini-key': key } : {};
+};
+
 export interface GeocodeResult {
   lat: number;
   lon: number;
@@ -50,20 +58,28 @@ export interface GeocodeResult {
 }
 
 export const geocodeLocation = async (location: string): Promise<GeocodeResult> => {
-  const response = await axios.post('/api/geocode', { location });
+  const response = await axios.post('/api/geocode', { location }, { headers: geminiHeaders() });
   return response.data;
 };
 
-export interface AnalyzeRadarPayload {
-  stationName: string;
-  stationId: string;
-  resolvedName: string;
-  bounds: [[number, number], [number, number]];
-  reflectivityImage: string;
-  velocityImage?: string;
-}
-
-export const analyzeRadarData = async (payload: AnalyzeRadarPayload): Promise<string> => {
-  const response = await axios.post('/api/radar/analyze', payload, { timeout: 120000 });
+export const analyzeRadarData = async (
+  radar: RadarData,
+  userLocation: { name: string; lat: number; lon: number } | null
+): Promise<string> => {
+  // The first and latest frames, so the analysis can compare them for movement.
+  const { frames } = radar;
+  const chosen = frames.length > 1 ? [frames[0], frames[frames.length - 1]] : frames;
+  const payload = {
+    stationId: radar.stationId,
+    userLocation,
+    frames: chosen.map(({ reflectivityMap, velocityMap, timestamp, elevation, summary }) => ({
+      reflectivityMap,
+      velocityMap,
+      timestamp,
+      elevation,
+      summary,
+    })),
+  };
+  const response = await axios.post('/api/radar/analyze', payload, { headers: geminiHeaders(), timeout: 120000 });
   return response.data.analysis;
 };

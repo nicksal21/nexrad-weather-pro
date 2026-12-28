@@ -15,29 +15,36 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 import { NEXRAD_STATIONS } from './src/stations.js';
+import { BR_TABLE, BV_TABLE, SW_TABLE } from './src/colorTables.js';
+import { basemapSvg, nearbyCounties, distanceAndBearing } from './src/basemap.js';
+import { analysisPrompt, summarizeSweep } from './src/analysis.js';
 
 const app = express();
 const isProduction = process.env.NODE_ENV === 'production';
 const isRenderDeploy = process.env.RENDER === 'true';
-const isLowMemoryMode = isRenderDeploy || process.env.RADAR_LOW_MEMORY === 'true';
+// K_SERVICE is set by Google Cloud Run, which hosts the published AI Studio app.
+const isLowMemoryMode = isRenderDeploy || !!process.env.K_SERVICE || process.env.RADAR_LOW_MEMORY === 'true';
 const PORT = Number(process.env.PORT) || 3000;
 const RADAR_IMAGE_SIZE = Number(process.env.RADAR_IMAGE_SIZE) || (isLowMemoryMode ? 384 : 2048);
-const RADAR_MAX_FRAMES = Number(process.env.RADAR_MAX_FRAMES) || (isLowMemoryMode ? 1 : 10);
+const RADAR_MAX_FRAMES = Number(process.env.RADAR_MAX_FRAMES) || (isLowMemoryMode ? 3 : 10);
 const RADAR_DOWNLOAD_TIMEOUT_MS = Number(process.env.RADAR_DOWNLOAD_TIMEOUT_MS) || 45000;
 const RADAR_MAX_FILE_BYTES = Number(process.env.RADAR_MAX_FILE_BYTES) || (isLowMemoryMode ? 40 * 1024 * 1024 : 100 * 1024 * 1024);
 const RADAR_RADIAL_STRIDE = Number(process.env.RADAR_RADIAL_STRIDE) || (isLowMemoryMode ? 2 : 1);
 const RADAR_INCLUDE_SPECTRAL_WIDTH = process.env.RADAR_INCLUDE_SPECTRAL_WIDTH !== undefined
   ? process.env.RADAR_INCLUDE_SPECTRAL_WIDTH === 'true'
   : !isLowMemoryMode;
-const RADAR_INCLUDE_MAP_OVERLAYS = process.env.RADAR_INCLUDE_MAP_OVERLAYS !== undefined
-  ? process.env.RADAR_INCLUDE_MAP_OVERLAYS === 'true'
-  : !isLowMemoryMode;
+// Images sent for AI analysis, with borders drawn in.
+const ANALYSIS_IMAGE_SIZE = isLowMemoryMode ? 768 : 1024;
+const RANGE_KM = 250;
+const KNOTS_PER_MPS = 1.94384;
 
 app.use(cors());
 app.use(express.json({ limit: '25mb' }));
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+// Visitors bring their own Gemini key. It arrives with each request, is used for that request
+// only, and must never be stored, logged, or replaced by a key of ours.
+function getGeminiClient(req: express.Request): GoogleGenAI | null {
+  const apiKey = req.get('x-gemini-key')?.trim();
   if (!apiKey) return null;
   return new GoogleGenAI({
     apiKey,
@@ -45,13 +52,17 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-function toDMS(deg: number, isLat: boolean) {
-  const absolute = Math.abs(deg);
-  const d = Math.floor(absolute);
-  const m = Math.floor((absolute - d) * 60);
-  const s = Math.round((absolute - d - m / 60) * 3600);
-  const direction = deg >= 0 ? (isLat ? 'N' : 'E') : (isLat ? 'S' : 'W');
-  return `${d}°${m}'${s}" ${direction}`;
+function sendGeminiError(res: express.Response, error: any, fallback: string) {
+  const status = typeof error?.status === 'number' ? error.status : 500;
+  console.error('[ERROR] Gemini request failed with status', status);
+  const message = String(error?.message ?? '');
+  if (status === 401 || status === 403 || /api key/i.test(message)) {
+    return res.status(401).json({ error: 'Gemini rejected your API key. Check the key and save it again.' });
+  }
+  if (status === 429) {
+    return res.status(429).json({ error: 'Your Gemini key has reached its usage limit. Try again later.' });
+  }
+  return res.status(500).json({ error: fallback });
 }
 
 function extractPngBase64(dataUrl: unknown): string | null {
@@ -85,69 +96,6 @@ function getDistance(lat1: number, lon1: number, lat2: number, lon2: number) {
 function deg2rad(deg: number) {
   return deg * (Math.PI / 180);
 }
-
-// Color tables based on user provided GRLevelX format
-const BR_TABLE = [
-  { val: -30, c1: [165, 165, 165, 0], c2: [8, 230, 230, 255] },
-  { val: 10, c1: [0, 165, 255, 255], c2: [0, 8, 197, 255] },
-  { val: 20, c1: [16, 255, 8, 255], c2: [10, 126, 3, 255] },
-  { val: 35, c1: [251, 238, 0, 255], c2: [210, 112, 2, 255] },
-  { val: 50, c1: [255, 0, 0, 255], c2: [171, 0, 1, 255] },
-  { val: 65, c1: [247, 1, 249, 255], c2: [136, 63, 174, 255] },
-  { val: 75, c1: [255, 255, 255, 255], c2: [184, 184, 184, 255] },
-  { val: 85, c1: [184, 184, 184, 255] },
-  { val: 95, c1: [184, 184, 184, 255] }
-];
-
-const BV_TABLE = [
-  { val: 120, c1: [255, 255, 98, 255] },
-  { val: 70, c1: [247, 186, 0, 255] },
-  { val: 65, c1: [243, 155, 3, 255] },
-  { val: 60, c1: [240, 121, 5, 255] },
-  { val: 55, c1: [247, 180, 87, 255] },
-  { val: 50, c1: [255, 176, 176, 255] },
-  { val: 40, c1: [255, 79, 79, 255] },
-  { val: 35, c1: [235, 42, 42, 255], c2: [255, 54, 54, 255] },
-  { val: 30, c1: [216, 31, 31, 255] },
-  { val: 25, c1: [170, 16, 16, 255], c2: [204, 0, 0, 255] },
-  { val: 20, c1: [139, 31, 31, 255] },
-  { val: 15, c1: [108, 28, 28, 255], c2: [114, 0, 0, 255] },
-  { val: 10, c1: [102, 52, 52, 255] },
-  { val: 5, c1: [144, 123, 123, 255], c2: [108, 63, 63, 255] },
-  { val: 0, c1: [172, 172, 172, 255] },
-  { val: -5, c1: [113, 138, 113, 255] },
-  { val: -10, c1: [58, 105, 58, 255] },
-  { val: -15, c1: [0, 160, 0, 255], c2: [0, 120, 0, 255] },
-  { val: -30, c1: [63, 255, 63, 255] },
-  { val: -40, c1: [170, 250, 184, 255] },
-  { val: -45, c1: [94, 219, 215, 255] },
-  { val: -50, c1: [9, 184, 250, 255] },
-  { val: -65, c1: [0, 42, 136, 255] },
-  { val: -70, c1: [6, 0, 102, 255] },
-  { val: -80, c1: [120, 0, 141, 255] },
-  { val: -90, c1: [172, 0, 159, 255] },
-  { val: -120, c1: [226, 0, 178, 255] }
-];
-
-const SW_TABLE = [
-  { val: 0, c1: [5, 5, 6, 255] },
-  { val: 2, c1: [42, 42, 49, 255] },
-  { val: 4, c1: [78, 77, 91, 255] },
-  { val: 6, c1: [115, 114, 133, 255] },
-  { val: 8, c1: [152, 148, 173, 255] },
-  { val: 10, c1: [200, 109, 105, 255] },
-  { val: 12, c1: [246, 75, 42, 255] },
-  { val: 14, c1: [248, 116, 52, 255] },
-  { val: 16, c1: [250, 161, 63, 255] },
-  { val: 18, c1: [252, 203, 73, 255] },
-  { val: 20, c1: [255, 244, 83, 255] },
-  { val: 22, c1: [255, 248, 111, 255] },
-  { val: 24, c1: [255, 250, 140, 255] },
-  { val: 26, c1: [255, 251, 170, 255] },
-  { val: 28, c1: [255, 252, 199, 255] },
-  { val: 30, c1: [255, 254, 226, 255] },
-  { val: 32, c1: [246, 246, 246, 255] }
-];
 
 function interpolateColor(val: number, table: any[]): [number, number, number, number] {
   const isAscending = table[0].val < table[table.length - 1].val;
@@ -214,8 +162,7 @@ async function generateRadarImage(
   type: 'reflect' | 'velocity' | 'spectrum',
   size: number = RADAR_IMAGE_SIZE,
   rangeKm: number = 250,
-  addMap: boolean = false,
-  stationCoords?: [number, number]
+  mapCoords?: [number, number]
 ) {
   const validRadials = radials.filter(r => r[type]);
   if (validRadials.length === 0) return null;
@@ -256,16 +203,17 @@ async function generateRadarImage(
       if (!radial) continue;
 
       const data = radial[type];
-      const binIdx = Math.floor(r / data.gate_size);
+      // Data starts at first_gate, about 2 km out, not at the radar itself.
+      const binIdx = Math.round((r - data.first_gate) / data.gate_size);
       
-      if (binIdx < data.moment_data.length) {
+      if (binIdx >= 0 && binIdx < data.moment_data.length) {
         const val = data.moment_data[binIdx];
         if (val === null || val === undefined) continue;
 
         let color: [number, number, number, number];
         if (type === 'reflect') color = getRefColor(val);
-        else if (type === 'velocity') color = getVelColor(val);
-        else color = getSWColor(val);
+        else if (type === 'velocity') color = getVelColor(val * KNOTS_PER_MPS);
+        else color = getSWColor(val * KNOTS_PER_MPS);
 
         const offset = (y * size + x) * 4;
         buffer[offset] = color[0];
@@ -278,17 +226,8 @@ async function generateRadarImage(
 
   let image = sharp(buffer, { raw: { width: size, height: size, channels: 4 } });
 
-  if (addMap && stationCoords) {
-    const svgOverlay = Buffer.from(`
-      <svg width="${size}" height="${size}">
-        <rect x="0" y="0" width="${size}" height="${size}" fill="none" stroke="#141414" stroke-width="8"/>
-        <circle cx="${center}" cy="${center}" r="20" fill="none" stroke="red" stroke-width="4"/>
-        <line x1="${center - 40}" y1="${center}" x2="${center + 40}" y2="${center}" stroke="red" stroke-width="4"/>
-        <line x1="${center}" y1="${center - 40}" x2="${center}" y2="${center + 40}" stroke="red" stroke-width="4"/>
-        <text x="40" y="80" font-family="monospace" font-size="48" fill="#141414" font-weight="bold">NEXRAD LEVEL II - ${type.toUpperCase()}</text>
-        <text x="40" y="140" font-family="monospace" font-size="36" fill="#141414">STATION: ${stationCoords[0].toFixed(4)}, ${stationCoords[1].toFixed(4)}</text>
-      </svg>
-    `);
+  if (mapCoords) {
+    const svgOverlay = Buffer.from(basemapSvg(mapCoords, size, rangeKm));
 
     const background = await sharp({
       create: {
@@ -314,6 +253,7 @@ function slimRadial(record: any) {
     const moment = record[type];
     if (moment) {
       slim[type] = {
+        first_gate: moment.first_gate,
         gate_size: moment.gate_size,
         moment_data: moment.moment_data,
       };
@@ -340,47 +280,59 @@ function* archiveBlocks(archive: Buffer) {
   }
 }
 
-// Reads blocks only until the first sweep with reflectivity, velocity and spectrum width is
-// complete. Sweeps run from the lowest tilt up, so that is the one we draw. Parsing the whole
-// archive at once needs several hundred MB and crashes a 512 MB server.
+// Reads blocks only until the lowest tilt is complete, because that is all we draw. Parsing the
+// whole archive at once needs several hundred MB and crashes a 512 MB server.
+//
+// NEXRAD radars scan the lowest tilt twice. The first sweep sees rain at full range. The second
+// measures wind, but leaves a blind ring in the rain data, so rain comes from the first and wind
+// from the second. Radars that do both in one sweep work too.
 function readLowestSweep(archive: Buffer) {
   const isBlockCompressed = archive.toString('latin1', ARCHIVE_HEADER_BYTES + 4, ARCHIVE_HEADER_BYTES + 7) === 'BZh';
   if (!isBlockCompressed) return readLowestTilt(archive); // older archives can't be read in blocks
 
-  let sweep: { elevNum: number; angle: number; mseconds: number; radials: any[]; types: Set<string> } | null = null;
-  const isUsable = () => sweep !== null && sweep.types.size === 3;
+  type Sweep = { elevNum: number; angle: number; mseconds: number; radials: any[] };
+  let rain: Sweep | null = null;
+  let current: Sweep | null = null;
+  const has = (sweep: Sweep | null, type: string) => !!sweep?.radials.some((radial) => radial[type]);
+  const hasWind = (sweep: Sweep | null) => has(sweep, 'velocity') && has(sweep, 'spectrum');
 
   scan: for (const block of archiveBlocks(archive)) {
     const parsed = new Level2Radar(block, { logger: false });
 
     for (const elevNum of parsed.listElevations()) {
-      if (sweep?.elevNum !== elevNum) {
-        if (isUsable()) break scan;
-        sweep = { elevNum, angle: 0, mseconds: 0, radials: [], types: new Set() };
+      if (current?.elevNum !== elevNum) {
+        if (!rain && has(current, 'reflect')) rain = current;
+        if (rain && hasWind(current)) break scan;
+        current = { elevNum, angle: 0, mseconds: 0, radials: [] };
       }
       for (const { record } of parsed.data[elevNum] as any[]) {
-        if (sweep!.radials.length === 0) {
-          sweep!.angle = Math.round(record.elevation_angle * 10) / 10;
-          sweep!.mseconds = record.mseconds;
+        if (current!.radials.length === 0) {
+          current!.angle = Math.round(record.elevation_angle * 10) / 10;
+          current!.mseconds = record.mseconds;
         }
-        const radial = slimRadial(record);
-        for (const type of ['reflect', 'velocity', 'spectrum']) {
-          if (radial[type]) sweep!.types.add(type);
-        }
-        sweep!.radials.push(radial);
+        current!.radials.push(slimRadial(record));
       }
     }
   }
 
-  if (!isUsable()) return null;
-  return {
-    ...sweep!,
-    radials: sweep!.radials.filter((_, index) => index % RADAR_RADIAL_STRIDE === 0),
-    timestamp: scanTime(archive.readUInt32BE(12), sweep!.mseconds),
-  };
+  const wind = hasWind(current) ? current! : null;
+  if (!rain && has(current, 'reflect')) rain = current;
+  if (!rain || !wind) return null;
+  // Only pair sweeps from the same tilt.
+  if (Math.abs(rain.angle - wind.angle) > 0.3) {
+    if (!has(wind, 'reflect')) return null;
+    rain = wind;
+  }
+
+  const thin = (radials: any[]) => radials.filter((_, index) => index % RADAR_RADIAL_STRIDE === 0);
+  const radials = [
+    ...thin(rain.radials).map(({ azimuth, reflect }) => ({ azimuth, reflect })),
+    ...thin(wind.radials).map(({ azimuth, velocity, spectrum }) => ({ azimuth, velocity, spectrum })),
+  ];
+  return { angle: rain.angle, radials, timestamp: scanTime(archive.readUInt32BE(12), rain.mseconds) };
 }
 
-// Full-quality mode: every sweep at the lowest tilt that has all three data types.
+// Fallback for older archives: parses everything, so it needs far more memory.
 function readLowestTilt(archive: Buffer) {
   const nexradData = new Level2Radar(archive);
   const elevGroups = new Map<number, number[]>();
@@ -427,7 +379,7 @@ function selectProcessableFiles(contents: any[]) {
     .sort((a: any, b: any) => Number(a.Size || 0) - Number(b.Size || 0));
 }
 
-async function processNexradFile(fileKey: string, fileSize: number | undefined, sLat: number, sLon: number) {
+async function processNexradFile(fileKey: string, fileSize: number | undefined, sLat: number, sLon: number, isLatest: boolean) {
   const fileUrl = `https://unidata-nexrad-level2.s3.amazonaws.com/${fileKey}`;
   console.log(`[DEBUG] Downloading Level II file (${fileSize ? `${Math.round(Number(fileSize) / (1024 * 1024))}MB` : 'unknown size'}): ${fileUrl}`);
 
@@ -438,7 +390,7 @@ async function processNexradFile(fileKey: string, fileSize: number | undefined, 
   });
 
   const archive: Buffer = fileResponse.data;
-  const scan = isLowMemoryMode ? readLowestSweep(archive) : readLowestTilt(archive);
+  const scan = readLowestSweep(archive);
   if (!scan || scan.radials.length === 0) {
     console.log(`[DEBUG] No elevation found with all three data types in file ${fileKey}. Skipping.`);
     return null;
@@ -447,7 +399,7 @@ async function processNexradFile(fileKey: string, fileSize: number | undefined, 
   const { radials: radialsAtElev, angle: minElevAngle, timestamp } = scan;
   console.log(`[DEBUG] Using elevation ${minElevAngle} deg (${radialsAtElev.length} radials)`);
 
-  const rangeKm = 250;
+  const rangeKm = RANGE_KM;
 
   const refImg = await generateRadarImage(radialsAtElev, 'reflect', RADAR_IMAGE_SIZE, rangeKm);
   const velImg = await generateRadarImage(radialsAtElev, 'velocity', RADAR_IMAGE_SIZE, rangeKm);
@@ -455,14 +407,11 @@ async function processNexradFile(fileKey: string, fileSize: number | undefined, 
     ? await generateRadarImage(radialsAtElev, 'spectrum', RADAR_IMAGE_SIZE, rangeKm)
     : null;
 
-  let refImgMap: Buffer | null = null;
-  let velImgMap: Buffer | null = null;
-  if (RADAR_INCLUDE_MAP_OVERLAYS) {
-    [refImgMap, velImgMap] = await Promise.all([
-      generateRadarImage(radialsAtElev, 'reflect', RADAR_IMAGE_SIZE, rangeKm, true, [sLat, sLon]),
-      generateRadarImage(radialsAtElev, 'velocity', RADAR_IMAGE_SIZE, rangeKm, true, [sLat, sLon]),
-    ]);
-  }
+  const mapCoords: [number, number] = [sLat, sLon];
+  const refImgMap = await generateRadarImage(radialsAtElev, 'reflect', ANALYSIS_IMAGE_SIZE, rangeKm, mapCoords);
+  const velImgMap = isLatest
+    ? await generateRadarImage(radialsAtElev, 'velocity', ANALYSIS_IMAGE_SIZE, rangeKm, mapCoords)
+    : null;
 
   if (!refImg) return null;
 
@@ -481,6 +430,7 @@ async function processNexradFile(fileKey: string, fileSize: number | undefined, 
     velocityMap: velImgMap ? `data:image/png;base64,${velImgMap.toString('base64')}` : null,
     bounds,
     elevation: minElevAngle,
+    summary: summarizeSweep(radialsAtElev, rangeKm),
     timestamp,
   };
 }
@@ -527,7 +477,11 @@ app.get('/api/radar/station', async (req, res) => {
       headers: { 'User-Agent': 'NEXRAD-Radar-Pro/1.0' }
     });
 
-    const stations = stationsResponse.data.features;
+    // Prefer full NEXRAD radars. The same list has airport radars (TDWR), which cover less
+    // ground and pick up more interference, and wind profilers, which have no scans.
+    const allStations = stationsResponse.data.features;
+    const nexradOnly = allStations.filter((s: any) => s.properties?.stationType === 'WSR-88D');
+    const stations = nexradOnly.length > 0 ? nexradOnly : allStations;
     let nearestStation = null;
     let minDistance = Infinity;
 
@@ -554,10 +508,10 @@ app.post('/api/geocode', async (req, res) => {
     return res.status(400).json({ error: 'Please enter a valid location query.' });
   }
 
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(req);
   if (!ai) {
-    return res.status(503).json({
-      error: 'Gemini API key is not configured. Check Settings > Secrets, or search by NEXRAD station ID (e.g. KINX).',
+    return res.status(400).json({
+      error: 'City and ZIP searches need a Gemini API key. Enter yours above, or search by station ID (e.g. KINX).',
     });
   }
 
@@ -589,9 +543,9 @@ app.post('/api/geocode', async (req, res) => {
     const parsed = JSON.parse(jsonStr);
     if (
       typeof parsed.lat !== 'number' ||
-      !Number.isFinite(parsed.lat) ||
+      Math.abs(parsed.lat) > 90 ||
       typeof parsed.lon !== 'number' ||
-      !Number.isFinite(parsed.lon) ||
+      Math.abs(parsed.lon) > 180 ||
       typeof parsed.resolvedName !== 'string' ||
       !parsed.resolvedName.trim()
     ) {
@@ -604,86 +558,61 @@ app.post('/api/geocode', async (req, res) => {
       resolvedName: parsed.resolvedName.trim(),
     });
   } catch (error: any) {
-    console.error('[ERROR] Geocode failed:', error?.message || error);
-    const status = typeof error?.status === 'number' ? error.status : 500;
-    if (status === 429) {
-      return res.status(429).json({ error: 'Rate limit reached while resolving location. Please try again shortly.' });
-    }
-    return res.status(status >= 400 && status < 600 ? status : 500).json({
-      error: error?.message || 'Failed to resolve location.',
-    });
+    return sendGeminiError(res, error, 'Failed to resolve location.');
   }
 });
 
 app.post('/api/radar/analyze', async (req, res) => {
-  const { stationName, stationId, resolvedName, bounds, reflectivityImage, velocityImage } = req.body ?? {};
+  const { stationId, userLocation, frames } = req.body ?? {};
 
-  if (typeof stationName !== 'string' || typeof stationId !== 'string' || typeof resolvedName !== 'string') {
-    return res.status(400).json({ error: 'Station details and location name are required.' });
+  const station = NEXRAD_STATIONS.find((s) => s.icao === stationId);
+  if (!station) return res.status(400).json({ error: 'Unknown radar station.' });
+  if (!Array.isArray(frames) || frames.length < 1 || frames.length > 2) {
+    return res.status(400).json({ error: 'One or two radar frames are required.' });
   }
 
-  const validBounds =
-    Array.isArray(bounds) &&
-    bounds.length === 2 &&
-    Array.isArray(bounds[0]) &&
-    bounds[0].length === 2 &&
-    Array.isArray(bounds[1]) &&
-    bounds[1].length === 2 &&
-    bounds.every((pair: unknown[]) => pair.every((n) => typeof n === 'number' && Number.isFinite(n)));
-
-  if (!validBounds) {
-    return res.status(400).json({ error: 'Valid geographic bounds are required.' });
+  // Oldest first; velocity comes from the latest frame only.
+  const latest = frames[frames.length - 1];
+  const reflectivity = frames.map((f: any) => extractPngBase64(f?.reflectivityMap));
+  const times = frames.map((f: any) => new Date(f?.timestamp));
+  if (reflectivity.some((image) => !image) || times.some((t) => Number.isNaN(t.getTime()))) {
+    return res.status(400).json({ error: 'Valid radar frames are required.' });
   }
+  const velocity = latest.velocityMap ? extractPngBase64(latest.velocityMap) : null;
 
-  const refBase64 = extractPngBase64(reflectivityImage);
-  if (!refBase64) {
-    return res.status(400).json({ error: 'Valid PNG reflectivity image is required.' });
-  }
-
-  const velBase64 = velocityImage ? extractPngBase64(velocityImage) : null;
-
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(req);
   if (!ai) {
-    return res.status(503).json({
-      error: 'Meteorological analysis requires a Gemini API key configured in Settings > Secrets.',
-    });
+    return res.status(400).json({ error: 'Add your Gemini API key above to enable AI-powered meteorological analysis.' });
   }
 
-  const nwLat = bounds[1][0];
-  const nwLon = bounds[0][1];
-  const seLat = bounds[0][0];
-  const seLon = bounds[1][1];
+  const origin: [number, number] = [station.location.lat, station.location.lon];
+  const hasUserLocation = Number.isFinite(userLocation?.lat) && Number.isFinite(userLocation?.lon);
+  const prompt = analysisPrompt({
+    stationId: station.icao,
+    stationName: `${station.name}, ${station.state}`,
+    times,
+    elevation: Number(latest.elevation),
+    summary: latest.summary,
+    hasVelocity: !!velocity,
+    rangeKm: RANGE_KM,
+    counties: nearbyCounties(origin, RANGE_KM),
+    user: hasUserLocation
+      ? {
+          name: String(userLocation.name ?? '').slice(0, 200),
+          ...distanceAndBearing(origin, [userLocation.lat, userLocation.lon]),
+        }
+      : null,
+  });
 
-  const prompt = `Analyze this NEXRAD Level II radar data.
-Station: ${stationName} (${stationId})
-User Location: ${resolvedName}
-Bounds: NW: ${toDMS(nwLat, true)} ${toDMS(nwLon, false)}, SE: ${toDMS(seLat, true)} ${toDMS(seLon, false)}
-
-I am providing the latest 0.5-degree reflectivity and velocity frames. The images have a light-mode map layer for geographic context.
-The red crosshair indicates the radar station location.
-
-Please provide a detailed meteorological analysis including:
-1. Significant precipitation patterns (intensity, movement).
-2. Velocity signatures (rotation, wind shear, divergence/convergence).
-3. Any severe weather indicators (hook echoes, TVS, bow echoes).
-4. Local impacts based on the geographic context provided by the map overlay.`;
-
-  const input: Array<
-    | { type: 'text'; text: string }
-    | { type: 'image'; mime_type: 'image/png'; data: string }
-  > = [
-    { type: 'text', text: prompt },
-    { type: 'image', mime_type: 'image/png', data: refBase64 },
-  ];
-
-  if (velBase64) {
-    input.push({ type: 'image', mime_type: 'image/png', data: velBase64 });
-  }
+  const images = velocity ? [...reflectivity, velocity] : reflectivity;
 
   try {
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
-      input,
+      input: [
+        { type: 'text', text: prompt },
+        ...images.map((data) => ({ type: 'image' as const, mime_type: 'image/png' as const, data: data! })),
+      ],
       store: false,
     });
 
@@ -694,17 +623,7 @@ Please provide a detailed meteorological analysis including:
 
     return res.json({ analysis: text });
   } catch (error: any) {
-    console.error('[ERROR] Gemini analysis failed:', error?.message || error);
-    const message = error?.message || '';
-    const status = typeof error?.status === 'number' ? error.status : 500;
-    if (status === 429 || message.includes('tokens') || message.includes('rate limit')) {
-      return res.status(429).json({
-        error: 'Analysis could not be provided at this time due to rate limits or token constraints.',
-      });
-    }
-    return res.status(status >= 400 && status < 600 ? status : 500).json({
-      error: 'Meteorological analysis is currently unavailable. Please try again later.',
-    });
+    return sendGeminiError(res, error, 'Meteorological analysis is currently unavailable. Please try again later.');
   }
 });
 
@@ -754,7 +673,7 @@ app.post('/api/radar/process', async (req, res) => {
 
     for (const file of files) {
       if (frames.length >= RADAR_MAX_FRAMES) break;
-      const frame = await processNexradFile(file.Key, file.Size, sLat, sLon);
+      const frame = await processNexradFile(file.Key, file.Size, sLat, sLon, frames.length === 0);
       if (frame) frames.push(frame);
     }
 
@@ -798,8 +717,8 @@ async function startServer() {
   }
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
-    console.log(`Deploy target: ${isLowMemoryMode ? 'Render (low-memory radar processing)' : 'local (full-quality radar processing)'}`);
-    console.log(`Radar settings: size=${RADAR_IMAGE_SIZE}, maxFrames=${RADAR_MAX_FRAMES}, spectralWidth=${RADAR_INCLUDE_SPECTRAL_WIDTH}, mapOverlays=${RADAR_INCLUDE_MAP_OVERLAYS}, maxFileMB=${Math.round(RADAR_MAX_FILE_BYTES / (1024 * 1024))}, radialStride=${RADAR_RADIAL_STRIDE}`);
+    console.log(`Deploy target: ${isLowMemoryMode ? 'low-memory radar processing' : 'full-quality radar processing'}`);
+    console.log(`Radar settings: size=${RADAR_IMAGE_SIZE}, maxFrames=${RADAR_MAX_FRAMES}, spectralWidth=${RADAR_INCLUDE_SPECTRAL_WIDTH}, maxFileMB=${Math.round(RADAR_MAX_FILE_BYTES / (1024 * 1024))}, radialStride=${RADAR_RADIAL_STRIDE}`);
     if (isLowMemoryMode) {
       const heapMb = Math.round((process.memoryUsage().heapTotal) / (1024 * 1024));
       console.log(`Node heap total: ${heapMb}MB (set NODE_OPTIONS=--max-old-space-size=320 on Render if OOM persists)`);
