@@ -1,17 +1,17 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Search, Wind, CloudRain, Loader2, Play, Pause, FastForward, Rewind, Info, AlertTriangle, ChevronLeft, ChevronRight, Layers } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import ReactMarkdown from 'react-markdown';
 import { MapContainer, TileLayer, ImageOverlay, Marker, useMap } from 'react-leaflet';
 import L from 'leaflet';
-import { getNearestStation, processRadarData, geocodeLocation, analyzeRadarData, RadarData } from './services/radarService';
+import { getNearestStation, listRadarScans, loadRadarFrame, geocodeLocation, analyzeRadarData, RadarData, RadarFrame } from './services/radarService';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Skeleton } from '@/components/ui/skeleton';
+import { LoadingClouds, LoadingStrip } from '@/components/LoadingClouds';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { NEXRAD_STATIONS } from './stations';
 import { BR_TABLE, BV_TABLE, SW_TABLE, ColorStop } from './colorTables';
@@ -41,6 +41,7 @@ interface RadarMapProps {
   layerType: 'reflectivity' | 'velocity' | 'spectralWidth';
   mapTheme: 'dark' | 'light';
   resetCounter: number;
+  progress: { loaded: number; total: number } | null;
 }
 
 function MapController({ center, bounds, resetCounter }: { center: [number, number], bounds?: L.LatLngBoundsExpression, resetCounter: number }) {
@@ -109,22 +110,28 @@ function ColorScale({ type }: { type: 'reflectivity' | 'velocity' | 'spectralWid
   );
 }
 
-function RadarMap({ data, mode, layerType, mapTheme, resetCounter }: RadarMapProps) {
-  const [currentIndex, setCurrentIndex] = useState(0);
+function RadarMap({ data, mode, layerType, mapTheme, resetCounter, progress }: RadarMapProps) {
+  // Tracked by time, not position: earlier frames are added in front while the map is showing.
+  const [currentTime, setCurrentTime] = useState<string | null>(null);
+  const foundIndex = data.frames.findIndex((frame) => frame.timestamp === currentTime);
+  const currentIndex = foundIndex === -1 ? data.frames.length - 1 : foundIndex;
+  const framesRef = useRef(data.frames);
+  framesRef.current = data.frames;
+  const setCurrentIndex = (next: number | ((index: number) => number)) =>
+    setCurrentTime((time) => {
+      const frames = framesRef.current;
+      const found = frames.findIndex((frame) => frame.timestamp === time);
+      const index = typeof next === 'function' ? next(found === -1 ? frames.length - 1 : found) : next;
+      return frames[index]?.timestamp ?? null;
+    });
   const [isPlaying, setIsPlaying] = useState(true);
   const [speed, setSpeed] = useState(500);
   const [opacity, setOpacity] = useState(80);
 
   useEffect(() => {
-    if (data.frames.length > 0) {
-      if (mode === 'latest') {
-        setCurrentIndex(data.frames.length - 1);
-        setIsPlaying(false);
-      } else {
-        setCurrentIndex(prev => Math.min(prev, data.frames.length - 1));
-      }
-    } else {
-      setCurrentIndex(0);
+    if (mode === 'latest') {
+      setCurrentIndex(data.frames.length - 1);
+      setIsPlaying(false);
     }
   }, [mode, data.frames.length]);
 
@@ -141,10 +148,14 @@ function RadarMap({ data, mode, layerType, mapTheme, resetCounter }: RadarMapPro
   const currentFrame = data.frames[currentIndex];
   
   // Calculate max bounds (roughly 500km around station)
-  const maxBounds: L.LatLngBoundsExpression = [
-    [data.stationCoords[0] - 5, data.stationCoords[1] - 5],
-    [data.stationCoords[0] + 5, data.stationCoords[1] + 5]
-  ];
+  // Memoized so that new frames don't move the map back to its starting view.
+  const maxBounds = useMemo<L.LatLngBoundsExpression>(
+    () => [
+      [data.stationCoords[0] - 5, data.stationCoords[1] - 5],
+      [data.stationCoords[0] + 5, data.stationCoords[1] + 5],
+    ],
+    [data.stationCoords]
+  );
 
   // CARTO stamps "API key required" on tiles requested without a key, so with no key we
   // leave the background map out and show the radar alone.
@@ -274,6 +285,11 @@ function RadarMap({ data, mode, layerType, mapTheme, resetCounter }: RadarMapPro
             <div className="bg-white/20 p-2 rounded-full animate-ping" />
           </Marker>
         </MapContainer>
+        {progress && (
+          <div className="absolute bottom-3 left-3 z-[1000]">
+            <LoadingStrip detail={`Earlier scans, ${progress.loaded} of ${progress.total}`} />
+          </div>
+        )}
       </div>
     </div>
   );
@@ -284,7 +300,6 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [radarData, setRadarData] = useState<RadarData | null>(null);
-  const [stationInfo, setStationInfo] = useState<any>(null);
   const [analysis, setAnalysis] = useState<string | null>(null);
   const [resolvedLocation, setResolvedLocation] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'loop' | 'latest'>('loop');
@@ -293,71 +308,114 @@ export default function App() {
   const [resetCounter, setResetCounter] = useState(0);
   const [hasApiKey, setHasApiKey] = useState(() => !!getStoredApiKey());
 
+  const [loadingDetail, setLoadingDetail] = useState('');
+  const [progress, setProgress] = useState<{ loaded: number; total: number } | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const searchRef = useRef<AbortController | null>(null);
+  const activeQuery = useRef('');
+
+  useEffect(() => () => searchRef.current?.abort(), []);
+
   const handleSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!location.trim()) return;
+    const query = location.trim();
+    if (!query) return;
+    if (loading && query === activeQuery.current) return; // a double click shouldn't start over
+    activeQuery.current = query;
+
+    // A new search stops the one before it, including frames still on their way.
+    searchRef.current?.abort();
+    const search = new AbortController();
+    searchRef.current = search;
+    const { signal } = search;
 
     setLoading(true);
     setError(null);
+    setNotice(null);
+    setProgress(null);
     setRadarData(null);
     setAnalysis(null);
-    setStationInfo(null);
     setResolvedLocation(null);
 
     try {
-      let lat: number, lon: number, resolvedName: string;
-      let currentStation: any = null;
+      let stationId: string;
+      let resolvedName: string;
       let userLocation: { name: string; lat: number; lon: number } | null = null;
 
-      const queryUpper = location.trim().toUpperCase();
-      const exactStation = stationMap.get(queryUpper);
-
+      const exactStation = stationMap.get(query.toUpperCase());
       if (exactStation) {
-        lat = exactStation.location.lat;
-        lon = exactStation.location.lon;
+        stationId = exactStation.icao;
         resolvedName = `${exactStation.name} (${exactStation.icao})`;
-        currentStation = {
-          station: {
-            id: exactStation.icao,
-            properties: { name: exactStation.name, stationId: exactStation.icao },
-            geometry: { coordinates: [lon, lat] }
-          },
-          distance: 0
-        };
-        setStationInfo(currentStation);
       } else {
-        const parsed = await geocodeLocation(location.trim());
-        lat = parsed.lat;
-        lon = parsed.lon;
-        resolvedName = parsed.resolvedName;
-        userLocation = { name: resolvedName, lat, lon };
+        setLoadingDetail(`Looking up ${query}`);
+        const place = await geocodeLocation(query, signal);
+        resolvedName = place.resolvedName;
+        userLocation = { name: resolvedName, lat: place.lat, lon: place.lon };
+        setLoadingDetail(`Finding the radar nearest ${resolvedName}`);
+        const nearest = await getNearestStation(place.lat, place.lon, signal);
+        stationId = nearest.station?.id?.split('/').pop() || nearest.station?.properties?.stationId;
       }
-
       setResolvedLocation(resolvedName);
 
-      if (!currentStation) {
-        currentStation = await getNearestStation(lat, lon);
-        setStationInfo(currentStation);
-      }
-      
-      const stationId = currentStation.station?.id?.split('/').pop() || currentStation.station?.properties?.stationId;
-      const radarResult = await processRadarData(stationId);
-      setRadarData(radarResult);
+      setLoadingDetail(`Finding the latest scans from ${stationId}`);
+      const list = await listRadarScans(stationId, signal);
+      const total = Math.min(list.maxFrames, list.scans.length);
+      setLoadingDetail(`Downloading and drawing the newest scan from ${list.stationName} (${list.stationId})`);
 
-      // Analyze via server-side Gemini endpoint
-      if (radarResult.frames.length > 0) {
+      const { stationName, stationCoords } = list;
+      let frames: RadarFrame[] = [];
+      let analysisStarted = false;
+      let failures = 0;
+      const current = (): RadarData => ({ frames, stationId: list.stationId, stationName, stationCoords });
+
+      // Runs alongside the remaining downloads.
+      const startAnalysis = async () => {
+        analysisStarted = true;
         try {
-          const analysisText = await analyzeRadarData(radarResult, userLocation);
-          setAnalysis(analysisText);
+          const text = await analyzeRadarData(current(), userLocation, signal);
+          if (!signal.aborted) setAnalysis(text);
         } catch (aiErr: any) {
+          if (signal.aborted) return;
           console.error('Analysis Error:', aiErr);
           setAnalysis(
             aiErr.response?.data?.error ||
               'Meteorological analysis is currently unavailable. Please try again later.'
           );
         }
+      };
+
+      for (const scan of list.scans) {
+        if (frames.length >= total) break;
+        // The newest frame and the third are the pair the analysis compares.
+        const role = frames.length === 0 ? 'latest' : frames.length === 2 ? 'earlier' : null;
+        try {
+          const frame = await loadRadarFrame(scan, role, signal);
+          if (signal.aborted) return;
+          failures = 0;
+          if (!frame) continue;
+          frames = [...frames, frame].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+        } catch (frameErr) {
+          if (signal.aborted) return;
+          failures += 1;
+          console.error('Frame Error:', frameErr);
+          if (failures < 3) continue;
+          if (frames.length === 0) throw frameErr;
+          break;
+        }
+
+        setRadarData(current());
+        setLoading(false);
+        setProgress(frames.length < total ? { loaded: frames.length, total } : null);
+        // Without a key there is nothing to wait for; the server replies with how to add one.
+        if (!analysisStarted && (role === 'earlier' || !getStoredApiKey())) startAnalysis();
       }
+
+      if (frames.length === 0) throw new Error(`No usable radar scans found for ${list.stationId}. Try another station.`);
+      setProgress(null);
+      if (frames.length < total) setNotice(`Showing ${frames.length} of ${total} scans. The others could not be loaded.`);
+      if (!analysisStarted) startAnalysis();
     } catch (err: any) {
+      if (signal.aborted) return;
       console.error('Search Error:', err);
       const status = err.response?.status;
       if (status === 502 || status === 503 || status === 504) {
@@ -366,7 +424,10 @@ export default function App() {
         setError(err.response?.data?.error || err.message || 'An unexpected error occurred.');
       }
     } finally {
-      setLoading(false);
+      if (!signal.aborted) {
+        setLoading(false);
+        setProgress(null);
+      }
     }
   };
 
@@ -394,7 +455,7 @@ export default function App() {
             </div>
             <Button
               type="submit"
-              disabled={loading}
+              aria-label="Analyze"
               className="bg-[#141414] text-[#E4E3E0] rounded-none hover:bg-[#141414]/90 px-8 uppercase font-bold tracking-tight"
             >
               {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Analyze'}
@@ -436,16 +497,8 @@ export default function App() {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className="grid grid-cols-1 lg:grid-cols-3 gap-6"
             >
-              <div className="lg:col-span-2 space-y-6">
-                <Skeleton className="h-[600px] w-full bg-[#141414]/5 rounded-none" />
-                <Skeleton className="h-40 w-full bg-[#141414]/5 rounded-none" />
-              </div>
-              <div className="space-y-6">
-                <Skeleton className="h-64 w-full bg-[#141414]/5 rounded-none" />
-                <Skeleton className="h-96 w-full bg-[#141414]/5 rounded-none" />
-              </div>
+              <LoadingClouds detail={loadingDetail} />
             </motion.div>
           )}
 
@@ -492,8 +545,8 @@ export default function App() {
                     <div className="flex flex-wrap items-center gap-4 border-t border-[#141414]/10 pt-3">
                       <Tabs value={viewMode} onValueChange={(v: any) => setViewMode(v)} className="w-auto">
                         <TabsList className="bg-[#141414] rounded-none h-8 p-0.5">
-                          <TabsTrigger value="loop" className="rounded-none h-7 text-[10px] uppercase font-bold data-[state=active]:bg-[#E4E3E0] data-[state=active]:text-[#141414]">Loop</TabsTrigger>
-                          <TabsTrigger value="latest" className="rounded-none h-7 text-[10px] uppercase font-bold data-[state=active]:bg-[#E4E3E0] data-[state=active]:text-[#141414]">Latest</TabsTrigger>
+                          <TabsTrigger value="loop" className="rounded-none h-7 text-[10px] uppercase font-bold text-[#E4E3E0] hover:text-white data-active:bg-[#E4E3E0] data-active:text-[#141414]">Loop</TabsTrigger>
+                          <TabsTrigger value="latest" className="rounded-none h-7 text-[10px] uppercase font-bold text-[#E4E3E0] hover:text-white data-active:bg-[#E4E3E0] data-active:text-[#141414]">Latest</TabsTrigger>
                         </TabsList>
                       </Tabs>
 
@@ -542,9 +595,12 @@ export default function App() {
                       layerType={layerType} 
                       mapTheme={mapTheme} 
                       resetCounter={resetCounter}
+                      progress={progress}
                     />
                   </CardContent>
                 </Card>
+
+                {notice && <p className="text-sm font-mono" role="status">{notice}</p>}
 
                 <Card className="bg-transparent border-[#141414] rounded-none shadow-none">
                   <CardHeader className="border-b border-[#141414] py-3 px-4">
@@ -592,11 +648,14 @@ export default function App() {
                     <ScrollArea className="h-[700px]">
                       <div className="p-6">
                         {!analysis ? (
-                          <div className="space-y-4">
-                            {[...Array(6)].map((_, i) => (
-                              <Skeleton key={`skeleton-analysis-${i}`} className={`h-4 bg-[#141414]/5 ${i % 2 === 0 ? 'w-full' : 'w-5/6'}`} />
-                            ))}
-                          </div>
+                          <LoadingClouds
+                            size="small"
+                            detail={
+                              progress && radarData.frames.length < 3
+                                ? 'Getting earlier scans, so the analysis can compare movement'
+                                : 'Gemini is reading the radar'
+                            }
+                          />
                         ) : (
                           <div className="prose prose-sm font-sans text-[#141414] max-w-none prose-headings:uppercase prose-headings:tracking-tight prose-headings:font-bold prose-p:leading-relaxed prose-li:leading-relaxed prose-strong:font-bold prose-hr:border-[#141414]/10">
                             <ReactMarkdown>{analysis}</ReactMarkdown>
