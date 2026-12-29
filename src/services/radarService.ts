@@ -46,8 +46,25 @@ export interface ScanList {
   maxFrames: number;
 }
 
-export const listRadarScans = async (stationId: string, signal: AbortSignal): Promise<ScanList> => {
-  const response = await axios.post('/api/radar/scans', { stationId }, { signal, timeout: 60000 });
+export interface Example {
+  title: string;
+  scan: string; // the newest scan shown
+  stationId: string;
+  stationName: string;
+  stationCoords: [number, number];
+  frames: RadarFrame[];
+  analysis: string;
+  analysisBy: string;
+}
+
+// Saved with the app, so it needs no key and no radar server.
+export const loadExample = async (signal: AbortSignal): Promise<Example> => {
+  const response = await axios.get('/example/example.json', { signal, timeout: 30000 });
+  return response.data;
+};
+
+export const listRadarScans = async (stationId: string, signal: AbortSignal, upTo?: string): Promise<ScanList> => {
+  const response = await axios.post('/api/radar/scans', { stationId, upTo }, { signal, timeout: 60000 });
   return response.data;
 };
 

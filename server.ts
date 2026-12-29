@@ -666,20 +666,25 @@ async function findStation(stationId: string) {
 // Step 1: which scans to load, newest first. The page then asks for them one at a time,
 // so it can show each one as soon as it is ready.
 app.post('/api/radar/scans', async (req, res) => {
-  const { stationId } = req.body ?? {};
+  const { stationId, upTo } = req.body ?? {};
   if (typeof stationId !== 'string' || !/^[A-Za-z0-9]{4}$/.test(stationId.trim())) {
     return res.status(400).json({ error: 'Valid station ID required' });
   }
   const id = stationId.trim().toUpperCase();
+  // For past storms: the newest scan to include.
+  if (upTo !== undefined && (typeof upTo !== 'string' || SCAN_KEY.exec(upTo)?.[1] !== id)) {
+    return res.status(400).json({ error: 'Valid scan required' });
+  }
 
   try {
     const station = await findStation(id);
-    const now = new Date();
+    const now = upTo ? new Date(`${upTo.slice(0, 10).replaceAll('/', '-')}T12:00:00Z`) : new Date();
     let contents = await listScans(id, now);
     if (contents.length < RADAR_MAX_FRAMES + SPARE_SCANS) {
       // Archives are grouped by UTC day, so just after midnight UTC the latest scans are under yesterday.
       contents = contents.concat(await listScans(id, new Date(now.getTime() - 86400000)));
     }
+    if (upTo) contents = contents.filter((f: any) => f.Key <= upTo);
     if (contents.length === 0) throw new Error(`No recent scans found for ${id}`);
 
     return res.json({

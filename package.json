@@ -8,6 +8,7 @@
     "build": "vite build",
     "start": "NODE_ENV=production NODE_OPTIONS='--max-old-space-size=320' node --import tsx server.ts",
     "preview": "vite preview",
+    "example": "tsx scripts/build-example.ts",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit"
   },

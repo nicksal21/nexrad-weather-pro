@@ -4,7 +4,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import ReactMarkdown from 'react-markdown';
 import { MapContainer, TileLayer, ImageOverlay, Marker, useMap } from 'react-leaflet';
 import L from 'leaflet';
-import { getNearestStation, listRadarScans, loadRadarFrame, geocodeLocation, analyzeRadarData, RadarData, RadarFrame } from './services/radarService';
+import { getNearestStation, loadExample, listRadarScans, loadRadarFrame, geocodeLocation, analyzeRadarData, RadarData, RadarFrame } from './services/radarService';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -313,21 +313,14 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const searchRef = useRef<AbortController | null>(null);
   const activeQuery = useRef('');
+  const [example, setExample] = useState<{ title: string; analysisBy: string } | null>(null);
 
-  useEffect(() => () => searchRef.current?.abort(), []);
-
-  const handleSearch = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    const query = location.trim();
-    if (!query) return;
-    if (loading && query === activeQuery.current) return; // a double click shouldn't start over
-    activeQuery.current = query;
-
-    // A new search stops the one before it, including frames still on their way.
+  // A new search stops the one before it, including frames still on their way.
+  const startOver = (query: string) => {
     searchRef.current?.abort();
     const search = new AbortController();
     searchRef.current = search;
-    const { signal } = search;
+    activeQuery.current = query;
 
     setLoading(true);
     setError(null);
@@ -336,6 +329,69 @@ export default function App() {
     setRadarData(null);
     setAnalysis(null);
     setResolvedLocation(null);
+    setExample(null);
+    return search.signal;
+  };
+
+  // A past storm saved with the app, for visitors without a Gemini key.
+  const openExample = async () => {
+    const signal = startOver('');
+    setLoadingDetail('Opening the example storm');
+    try {
+      const saved = await loadExample(signal);
+      const { stationId, stationName, stationCoords } = saved;
+      let { frames } = saved;
+      const show = () => setRadarData({ frames, stationId, stationName, stationCoords });
+      setResolvedLocation(`${stationName} (${stationId})`);
+      setExample({ title: saved.title, analysisBy: saved.analysisBy });
+      setAnalysis(saved.analysis);
+      show();
+      setLoading(false);
+
+      // Earlier scans come from the public archive. The example still works if they don't load.
+      const wanted = 10;
+      if (frames.length >= wanted) return;
+      setProgress({ loaded: frames.length, total: wanted });
+      const list = await listRadarScans(stationId, signal, saved.scan);
+      const total = Math.min(wanted, list.scans.length);
+      for (const scan of list.scans) {
+        if (frames.length >= total) break;
+        if (scan === saved.scan) continue;
+        const frame = await loadRadarFrame(scan, null, signal);
+        if (signal.aborted) return;
+        if (!frame || frames.some((f) => f.timestamp === frame.timestamp)) continue;
+        frames = [...frames, frame].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+        show();
+        setProgress({ loaded: frames.length, total });
+      }
+    } catch (err) {
+      if (signal.aborted) return;
+      console.error('Example Error:', err);
+      setRadarData((data) => {
+        if (!data) setError('The example could not be opened. Please try again.');
+        else setNotice('Some earlier scans could not be loaded, so the loop is shorter.');
+        return data;
+      });
+    } finally {
+      if (!signal.aborted) {
+        setLoading(false);
+        setProgress(null);
+      }
+    }
+  };
+
+  // Lets other sites link straight to the example: /?example
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).has('example')) openExample();
+    return () => searchRef.current?.abort();
+  }, []);
+
+  const handleSearch = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const query = location.trim();
+    if (!query) return;
+    if (loading && query === activeQuery.current) return; // a double click shouldn't start over
+    const signal = startOver(query);
 
     try {
       let stationId: string;
@@ -488,6 +544,9 @@ export default function App() {
                   Station IDs (e.g. KINX) work without a Gemini API key. City and ZIP searches and AI analysis need one.
                 </p>
               )}
+              <Button variant="outline" onClick={openExample} className="mt-6 h-10 px-6 rounded-none border-[#141414] uppercase font-bold tracking-tight">
+                See an example, no key needed
+              </Button>
             </motion.div>
           )}
 
@@ -529,6 +588,11 @@ export default function App() {
               exit={{ opacity: 0 }}
               className="grid grid-cols-1 lg:grid-cols-3 gap-6"
             >
+              {example && (
+                <p className="lg:col-span-3 border border-[#141414] px-4 py-3 text-sm">
+                  <strong>Example: {example.title}.</strong> This is a past storm, not current weather. Search above for live radar.
+                </p>
+              )}
               <div className="lg:col-span-2 space-y-6">
                 <Card className="bg-transparent border-[#141414] rounded-none shadow-none overflow-hidden h-[700px] flex flex-col">
                   <CardHeader className="border-b border-[#141414] py-3 px-4 flex flex-col gap-4">
@@ -658,7 +722,17 @@ export default function App() {
                           />
                         ) : (
                           <div className="prose prose-sm font-sans text-[#141414] max-w-none prose-headings:uppercase prose-headings:tracking-tight prose-headings:font-bold prose-p:leading-relaxed prose-li:leading-relaxed prose-strong:font-bold prose-hr:border-[#141414]/10">
+                            {example && (
+                              <p className="border-b border-[#141414]/20 pb-4">
+                                <strong>Saved analysis, written by {example.analysisBy}.</strong> Live searches are analyzed by Gemini, using your own API key.
+                              </p>
+                            )}
                             <ReactMarkdown>{analysis}</ReactMarkdown>
+                            {!example && !hasApiKey && (
+                              <Button variant="outline" onClick={openExample} className="mt-2 h-10 px-4 rounded-none border-[#141414] uppercase font-bold tracking-tight">
+                                See an example analysis
+                              </Button>
+                            )}
                           </div>
                         )}
                       </div>
