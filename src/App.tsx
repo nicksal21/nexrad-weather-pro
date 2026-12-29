@@ -14,6 +14,9 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { NEXRAD_STATIONS } from './stations';
+import { BR_TABLE, BV_TABLE, SW_TABLE, ColorStop } from './colorTables';
+import { ApiKeySettings } from '@/components/ApiKeySettings';
+import { getStoredApiKey } from '@/lib/geminiApiKey';
 
 const stationMap = new Map();
 NEXRAD_STATIONS.forEach(s => {
@@ -55,84 +58,53 @@ function MapController({ center, bounds, resetCounter }: { center: [number, numb
 }
 
 
-const REF_SCALE = [
-  { dbz: -30, color: '#A5A5A500' },
-  { dbz: 10, color: '#00A5FF' },
-  { dbz: 20, color: '#10FF08' },
-  { dbz: 35, color: '#FBEE00' },
-  { dbz: 50, color: '#FF0000' },
-  { dbz: 65, color: '#F701F9' },
-  { dbz: 75, color: '#FFFFFF' },
-  { dbz: 85, color: '#B8B8B8' },
-];
+const LEGENDS: Record<'reflectivity' | 'velocity' | 'spectralWidth', { table: ColorStop[]; labels: number[]; unit: string }> = {
+  reflectivity: { table: BR_TABLE, labels: [-30, 10, 20, 35, 50, 65, 75], unit: 'dBZ' },
+  velocity: { table: BV_TABLE, labels: [-120, -90, -65, -40, -15, 0, 15, 40, 65, 120], unit: 'knots; negative is toward the radar' },
+  spectralWidth: { table: SW_TABLE, labels: [0, 8, 16, 24, 32], unit: 'knots' },
+};
 
-const VEL_SCALE = [
-  { kts: -120, color: '#E200B2' },
-  { kts: -100, color: '#AC009F' },
-  { kts: -80, color: '#78008D' },
-  { kts: -60, color: '#09B8FA' },
-  { kts: -40, color: '#AAFAB8' },
-  { kts: -20, color: '#00A000' },
-  { kts: -10, color: '#3A693A' },
-  { kts: 0, color: '#ACACAC' },
-  { kts: 10, color: '#663434' },
-  { kts: 20, color: '#8B1F1F' },
-  { kts: 30, color: '#D81F1F' },
-  { kts: 40, color: '#FF4F4F' },
-  { kts: 50, color: '#FFB0B0' },
-  { kts: 60, color: '#F07905' },
-  { kts: 70, color: '#F7BA00' },
-  { kts: 120, color: '#FFFF62' },
-];
-
-const SW_SCALE = [
-  { kts: 0, color: '#050506' },
-  { kts: 4, color: '#4E4D5B' },
-  { kts: 8, color: '#9894AD' },
-  { kts: 12, color: '#F64B2A' },
-  { kts: 16, color: '#FA013F' },
-  { kts: 20, color: '#FFF453' },
-  { kts: 24, color: '#FFFA8C' },
-  { kts: 28, color: '#FFFC7C' },
-  { kts: 32, color: '#F6F6F6' },
-];
-
+// Drawn from the same tables that color the radar, so the two always match.
 function ColorScale({ type }: { type: 'reflectivity' | 'velocity' | 'spectralWidth' }) {
-  const scale = type === 'reflectivity' ? REF_SCALE : type === 'velocity' ? VEL_SCALE : SW_SCALE;
-  
-  const minVal = type === 'reflectivity' ? (scale[0] as any).dbz : (scale[0] as any).kts;
-  const maxVal = type === 'reflectivity' ? (scale[scale.length - 1] as any).dbz : (scale[scale.length - 1] as any).kts;
-  const range = maxVal - minVal;
+  const { table, labels, unit } = LEGENDS[type];
+  const stops = [...table].sort((a, b) => a.val - b.val);
+  const ascending = table[0].val < table[table.length - 1].val;
+  const min = stops[0].val;
+  const max = stops[stops.length - 1].val;
+  const percent = (val: number) => ((val - min) / (max - min)) * 100;
+  const css = ([red, green, blue, alpha]: number[]) => `rgba(${red}, ${green}, ${blue}, ${alpha / 255})`;
 
-  const gradientStops = scale.map(s => {
-    const val = type === 'reflectivity' ? (s as any).dbz : (s as any).kts;
-    const percent = range === 0 ? 0 : ((val - minVal) / range) * 100;
-    return `${s.color} ${percent}%`;
-  }).join(', ');
-
-  const gradient = `linear-gradient(to right, ${gradientStops})`;
+  // Each entry runs from c1 at its own value to c2 at the next value along the table.
+  const gradient = table
+    .flatMap((stop, i) => {
+      const next = table[i + 1];
+      return next
+        ? [
+            { at: percent(stop.val), color: css(stop.c1) },
+            { at: percent(next.val), color: css(stop.c2 ?? next.c1) },
+          ]
+        : [{ at: percent(stop.val), color: css(stop.c1) }];
+    });
+  if (!ascending) gradient.reverse();
 
   return (
     <div className="flex flex-col gap-1 min-w-[240px] w-full max-w-md">
-      <div 
-        className="h-3 border border-[#141414]/10 w-full" 
-        style={{ background: gradient }}
+      <div
+        className="h-3 border border-[#141414]/10 w-full"
+        style={{ background: `linear-gradient(to right, ${gradient.map((g) => `${g.color} ${g.at}%`).join(', ')})` }}
       />
       <div className="relative w-full h-3">
-        {scale.map((s, i) => {
-          const val = type === 'reflectivity' ? (s as any).dbz : (s as any).kts;
-          const percent = range === 0 ? 0 : ((val - minVal) / range) * 100;
-          return (
-            <span 
-              key={i} 
-              className="absolute top-0 text-[6px] font-mono opacity-60 transform -translate-x-1/2"
-              style={{ left: `${percent}%` }}
-            >
-              {val}
-            </span>
-          );
-        })}
+        {labels.map((val) => (
+          <span
+            key={val}
+            className="absolute top-0 text-[9px] font-mono opacity-70 transform -translate-x-1/2"
+            style={{ left: `${percent(val)}%` }}
+          >
+            {val}
+          </span>
+        ))}
       </div>
+      <span className="text-[9px] font-mono opacity-70">{unit}</span>
     </div>
   );
 }
@@ -319,6 +291,7 @@ export default function App() {
   const [layerType, setLayerType] = useState<'reflectivity' | 'velocity' | 'spectralWidth'>('reflectivity');
   const [mapTheme, setMapTheme] = useState<'dark' | 'light'>('dark');
   const [resetCounter, setResetCounter] = useState(0);
+  const [hasApiKey, setHasApiKey] = useState(() => !!getStoredApiKey());
 
   const handleSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -334,6 +307,7 @@ export default function App() {
     try {
       let lat: number, lon: number, resolvedName: string;
       let currentStation: any = null;
+      let userLocation: { name: string; lat: number; lon: number } | null = null;
 
       const queryUpper = location.trim().toUpperCase();
       const exactStation = stationMap.get(queryUpper);
@@ -356,6 +330,7 @@ export default function App() {
         lat = parsed.lat;
         lon = parsed.lon;
         resolvedName = parsed.resolvedName;
+        userLocation = { name: resolvedName, lat, lon };
       }
 
       setResolvedLocation(resolvedName);
@@ -371,16 +346,8 @@ export default function App() {
 
       // Analyze via server-side Gemini endpoint
       if (radarResult.frames.length > 0) {
-        const latestFrame = radarResult.frames[radarResult.frames.length - 1];
         try {
-          const analysisText = await analyzeRadarData({
-            stationName: radarResult.stationName,
-            stationId: radarResult.stationId,
-            resolvedName,
-            bounds: latestFrame.bounds,
-            reflectivityImage: latestFrame.reflectivityMap || latestFrame.reflectivity,
-            velocityImage: latestFrame.velocityMap || latestFrame.velocity || undefined,
-          });
+          const analysisText = await analyzeRadarData(radarResult, userLocation);
           setAnalysis(analysisText);
         } catch (aiErr: any) {
           console.error('Analysis Error:', aiErr);
@@ -435,6 +402,7 @@ export default function App() {
           </form>
         </div>
 
+        <ApiKeySettings onKeyChange={setHasApiKey} />
       </header>
 
       <main className="p-6 max-w-7xl mx-auto">
@@ -454,6 +422,11 @@ export default function App() {
               <p className="text-sm font-mono opacity-60 max-w-md">
                 Enter a US location or NEXRAD station ID (e.g. KINX) to fetch real-time Level II radar data and generate AI-powered storm tracking insights.
               </p>
+              {!hasApiKey && (
+                <p className="text-xs font-mono text-amber-800 bg-amber-50 border border-amber-200 px-4 py-2 mt-4 max-w-md">
+                  Station IDs (e.g. KINX) work without a Gemini API key. City and ZIP searches and AI analysis need one.
+                </p>
+              )}
             </motion.div>
           )}
 

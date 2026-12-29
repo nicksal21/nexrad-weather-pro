@@ -15,9 +15,9 @@ View your app in AI Studio: https://ai.studio/apps/5e1d4b25-2a39-4cef-8880-671ac
 
 1. Install dependencies:
    `npm install`
-2. (Optional) Set `GEMINI_API_KEY` in `.env.local` as a developer fallback, or enter your key in the app UI after starting
-3. Run the app:
+2. Run the app:
    `npm run dev`
+3. For city and ZIP search and AI analysis, enter a Gemini API key in the app
 
 ## Deploy on Render
 
@@ -36,6 +36,6 @@ For the background map, set `VITE_CARTO_KEY` to a free key from [CARTO](https://
 
 **Important:** Do not use `npx tsx server.ts` as the start command — it skips the heap limit and production defaults from `npm start`.
 
-Render automatically sets `RENDER=true`, which enables low-memory radar processing (smaller images, fewer frames, file-size limits). Local runs via `npm run dev` or `npm start` use full-quality settings (2048px images, up to 10 frames, all spectral-width layers, and map overlays for AI analysis).
+Low-memory mode (smaller images, 3 frames instead of 10) turns on by itself on Render and on Google Cloud Run, which hosts the AI Studio version. Local runs use full quality.
 
 You can force low-memory mode locally for testing with `RADAR_LOW_MEMORY=true npm run dev`.
