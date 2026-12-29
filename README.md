@@ -36,6 +36,8 @@ NODE_OPTIONS=--max-old-space-size=320
 
 For the background map, set `VITE_CARTO_KEY` to a free key from [CARTO](https://carto.com/basemaps/apikey). The key is read when the app is built, so redeploy after changing it.
 
+The example storm that visitors can open without a key is saved in `public/example/example.json`. To rebuild it with all 10 scans and an analysis written by Gemini, start the app with `npm run dev`, then in a second terminal set `GEMINI_API_KEY` and run `npm run example`. The key is used once and isn't saved. To link straight to the example, add `?example` to the app's address.
+
 **Important:** Do not use `npx tsx server.ts` as the start command — it skips the heap limit and production defaults from `npm start`.
 
 Low-memory mode (smaller images) turns on by itself on Render and on Google Cloud Run, which hosts the AI Studio version. Local runs use full quality.
