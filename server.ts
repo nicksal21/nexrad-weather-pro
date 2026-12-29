@@ -26,7 +26,7 @@ const isRenderDeploy = process.env.RENDER === 'true';
 const isLowMemoryMode = isRenderDeploy || !!process.env.K_SERVICE || process.env.RADAR_LOW_MEMORY === 'true';
 const PORT = Number(process.env.PORT) || 3000;
 const RADAR_IMAGE_SIZE = Number(process.env.RADAR_IMAGE_SIZE) || (isLowMemoryMode ? 384 : 2048);
-const RADAR_MAX_FRAMES = Number(process.env.RADAR_MAX_FRAMES) || (isLowMemoryMode ? 3 : 10);
+const RADAR_MAX_FRAMES = Number(process.env.RADAR_MAX_FRAMES) || 10;
 const RADAR_DOWNLOAD_TIMEOUT_MS = Number(process.env.RADAR_DOWNLOAD_TIMEOUT_MS) || 45000;
 const RADAR_MAX_FILE_BYTES = Number(process.env.RADAR_MAX_FILE_BYTES) || (isLowMemoryMode ? 40 * 1024 * 1024 : 100 * 1024 * 1024);
 const RADAR_RADIAL_STRIDE = Number(process.env.RADAR_RADIAL_STRIDE) || (isLowMemoryMode ? 2 : 1);
@@ -296,13 +296,18 @@ function readLowestSweep(archive: Buffer) {
   const has = (sweep: Sweep | null, type: string) => !!sweep?.radials.some((radial) => radial[type]);
   const hasWind = (sweep: Sweep | null) => has(sweep, 'velocity') && has(sweep, 'spectrum');
 
+  let complete = false;
+
   scan: for (const block of archiveBlocks(archive)) {
     const parsed = new Level2Radar(block, { logger: false });
 
     for (const elevNum of parsed.listElevations()) {
       if (current?.elevNum !== elevNum) {
         if (!rain && has(current, 'reflect')) rain = current;
-        if (rain && hasWind(current)) break scan;
+        if (rain && hasWind(current)) {
+          complete = true;
+          break scan;
+        }
         current = { elevNum, angle: 0, mseconds: 0, radials: [] };
       }
       for (const { record } of parsed.data[elevNum] as any[]) {
@@ -329,7 +334,7 @@ function readLowestSweep(archive: Buffer) {
     ...thin(rain.radials).map(({ azimuth, reflect }) => ({ azimuth, reflect })),
     ...thin(wind.radials).map(({ azimuth, velocity, spectrum }) => ({ azimuth, velocity, spectrum })),
   ];
-  return { angle: rain.angle, radials, timestamp: scanTime(archive.readUInt32BE(12), rain.mseconds) };
+  return { angle: rain.angle, radials, timestamp: scanTime(archive.readUInt32BE(12), rain.mseconds), complete };
 }
 
 // Fallback for older archives: parses everything, so it needs far more memory.
@@ -348,7 +353,7 @@ function readLowestTilt(archive: Buffer) {
     const radials = elevNums.flatMap((e) => nexradData.data[e].map((r: any) => r.record));
     if (['reflect', 'velocity', 'spectrum'].every((type) => radials.some((r: any) => r[type]))) {
       const timestamp = scanTime(nexradData.header.modified_julian_date, radials[0].mseconds ?? 0);
-      return { angle, radials, timestamp };
+      return { angle, radials, timestamp, complete: true };
     }
   }
   return null;
@@ -379,18 +384,36 @@ function selectProcessableFiles(contents: any[]) {
     .sort((a: any, b: any) => Number(a.Size || 0) - Number(b.Size || 0));
 }
 
-async function processNexradFile(fileKey: string, fileSize: number | undefined, sLat: number, sLon: number, isLatest: boolean) {
+// The lowest tilt is at the start of the file, so the first few MB are usually enough.
+const FIRST_DOWNLOAD_BYTES = 5 * 1024 * 1024;
+
+async function downloadLowestSweep(fileKey: string) {
   const fileUrl = `https://unidata-nexrad-level2.s3.amazonaws.com/${fileKey}`;
-  console.log(`[DEBUG] Downloading Level II file (${fileSize ? `${Math.round(Number(fileSize) / (1024 * 1024))}MB` : 'unknown size'}): ${fileUrl}`);
+  const download = async (headers: Record<string, string>) => {
+    const response = await axios.get(fileUrl, {
+      responseType: 'arraybuffer',
+      timeout: RADAR_DOWNLOAD_TIMEOUT_MS,
+      maxContentLength: RADAR_MAX_FILE_BYTES,
+      headers,
+    });
+    return response.data as Buffer;
+  };
 
-  const fileResponse = await axios.get(fileUrl, {
-    responseType: 'arraybuffer',
-    timeout: RADAR_DOWNLOAD_TIMEOUT_MS,
-    ...(isLowMemoryMode ? { maxContentLength: RADAR_MAX_FILE_BYTES } : {}),
-  });
+  const start = await download({ Range: `bytes=0-${FIRST_DOWNLOAD_BYTES - 1}` });
+  const isWholeFile = start.length !== FIRST_DOWNLOAD_BYTES;
+  const isBlockCompressed = start.toString('latin1', ARCHIVE_HEADER_BYTES + 4, ARCHIVE_HEADER_BYTES + 7) === 'BZh';
+  if (isWholeFile || isBlockCompressed) {
+    const scan = readLowestSweep(start);
+    if (isWholeFile || scan?.complete) return scan;
+  }
+  return readLowestSweep(await download({}));
+}
 
-  const archive: Buffer = fileResponse.data;
-  const scan = readLowestSweep(archive);
+// 'latest' and 'earlier' frames also get the images and numbers the AI analysis needs.
+type AnalysisRole = 'latest' | 'earlier' | null;
+
+async function processNexradFile(fileKey: string, sLat: number, sLon: number, role: AnalysisRole) {
+  const scan = await downloadLowestSweep(fileKey);
   if (!scan || scan.radials.length === 0) {
     console.log(`[DEBUG] No elevation found with all three data types in file ${fileKey}. Skipping.`);
     return null;
@@ -408,8 +431,10 @@ async function processNexradFile(fileKey: string, fileSize: number | undefined, 
     : null;
 
   const mapCoords: [number, number] = [sLat, sLon];
-  const refImgMap = await generateRadarImage(radialsAtElev, 'reflect', ANALYSIS_IMAGE_SIZE, rangeKm, mapCoords);
-  const velImgMap = isLatest
+  const refImgMap = role
+    ? await generateRadarImage(radialsAtElev, 'reflect', ANALYSIS_IMAGE_SIZE, rangeKm, mapCoords)
+    : null;
+  const velImgMap = role === 'latest'
     ? await generateRadarImage(radialsAtElev, 'velocity', ANALYSIS_IMAGE_SIZE, rangeKm, mapCoords)
     : null;
 
@@ -430,8 +455,8 @@ async function processNexradFile(fileKey: string, fileSize: number | undefined, 
     velocityMap: velImgMap ? `data:image/png;base64,${velImgMap.toString('base64')}` : null,
     bounds,
     elevation: minElevAngle,
-    summary: summarizeSweep(radialsAtElev, rangeKm),
-    timestamp,
+    summary: role === 'latest' ? summarizeSweep(radialsAtElev, rangeKm) : null,
+    timestamp: new Date(timestamp).toISOString(),
   };
 }
 
@@ -627,75 +652,88 @@ app.post('/api/radar/analyze', async (req, res) => {
   }
 });
 
-app.post('/api/radar/process', async (req, res) => {
-  const { stationId } = req.body;
-  if (typeof stationId !== 'string' || !/^[A-Za-z0-9]{3,5}$/.test(stationId.trim())) {
+async function findStation(stationId: string) {
+  const known = NEXRAD_STATIONS.find((s) => s.icao === stationId);
+  if (known) return { name: known.name, coords: [known.location.lat, known.location.lon] as [number, number] };
+
+  const response = await axios.get(`https://api.weather.gov/radar/stations/${stationId}`, {
+    headers: { 'User-Agent': 'NEXRAD-Radar-Pro/1.0' },
+  });
+  const [lon, lat] = response.data.geometry.coordinates;
+  return { name: response.data.properties.name as string, coords: [lat, lon] as [number, number] };
+}
+
+// Step 1: which scans to load, newest first. The page then asks for them one at a time,
+// so it can show each one as soon as it is ready.
+app.post('/api/radar/scans', async (req, res) => {
+  const { stationId } = req.body ?? {};
+  if (typeof stationId !== 'string' || !/^[A-Za-z0-9]{4}$/.test(stationId.trim())) {
     return res.status(400).json({ error: 'Valid station ID required' });
   }
-
-  const stationIdUpper = stationId.trim().toUpperCase();
+  const id = stationId.trim().toUpperCase();
 
   try {
+    const station = await findStation(id);
     const now = new Date();
-    let contents = await listScans(stationIdUpper, now);
-    if (contents.length < RADAR_MAX_FRAMES) {
+    let contents = await listScans(id, now);
+    if (contents.length < RADAR_MAX_FRAMES + SPARE_SCANS) {
       // Archives are grouped by UTC day, so just after midnight UTC the latest scans are under yesterday.
-      const yesterday = new Date(now.getTime() - 86400000);
-      contents = contents.concat(await listScans(stationIdUpper, yesterday));
+      contents = contents.concat(await listScans(id, new Date(now.getTime() - 86400000)));
     }
-    if (contents.length === 0) throw new Error(`No recent scans found for ${stationIdUpper}`);
+    if (contents.length === 0) throw new Error(`No recent scans found for ${id}`);
 
-    // Filter and sort by key (timestamp is in filename)
-    const files = selectProcessableFiles(contents);
-
-    console.log(`[DEBUG] Found ${contents.length} files, ${files.length} candidate scans${isLowMemoryMode ? ` under ${Math.round(RADAR_MAX_FILE_BYTES / (1024 * 1024))}MB` : ''}`);
-
-    const frames: any[] = [];
-    let sLat: number, sLon: number, sName: string;
-    
-    try {
-      const stationCoordsResponse = await axios.get(`https://api.weather.gov/radar/stations/${stationIdUpper}`, {
-        headers: { 'User-Agent': 'NEXRAD-Radar-Pro/1.0' }
-      });
-      [sLon, sLat] = stationCoordsResponse.data.geometry.coordinates;
-      sName = stationCoordsResponse.data.properties.name;
-    } catch (err) {
-      console.warn(`[WARN] Failed to fetch station from weather.gov, checking local list: ${stationIdUpper}`);
-      const localStation = NEXRAD_STATIONS.find(s => s.icao === stationIdUpper);
-      if (localStation) {
-        sLat = localStation.location.lat;
-        sLon = localStation.location.lon;
-        sName = localStation.name;
-      } else {
-        throw new Error(`Station ${stationIdUpper} not found`);
-      }
-    }
-
-    for (const file of files) {
-      if (frames.length >= RADAR_MAX_FRAMES) break;
-      const frame = await processNexradFile(file.Key, file.Size, sLat, sLon, frames.length === 0);
-      if (frame) frames.push(frame);
-    }
-
-    if (frames.length === 0) {
-      throw new Error('No processable radar scans found. Recent files may be too large for this server.');
-    }
-
-    // Sort frames chronologically
-    const sortedFrames = frames.sort((a, b) => a.timestamp - b.timestamp);
-
-    res.json({
-      frames: sortedFrames.map(f => ({ ...f, timestamp: new Date(f.timestamp).toISOString() })),
-      stationId: stationIdUpper,
-      stationName: sName,
-      stationCoords: [sLat, sLon]
+    return res.json({
+      stationId: id,
+      stationName: station.name,
+      stationCoords: station.coords,
+      scans: selectProcessableFiles(contents).slice(0, RADAR_MAX_FRAMES + SPARE_SCANS).map((f: any) => f.Key),
+      maxFrames: RADAR_MAX_FRAMES,
     });
+  } catch (error: any) {
+    console.error('[ERROR] Listing scans failed:', error.message);
+    return res.status(500).json({ error: error.message });
+  }
+});
 
+// Extra scans offered in case some can't be used.
+const SPARE_SCANS = 4;
+const SCAN_KEY = /^\d{4}\/\d{2}\/\d{2}\/([A-Z0-9]{4})\/\1\d{8}_\d{6}(_V\d{2})?(\.gz)?$/;
+
+// Scans never change, so finished frames are kept for repeat searches.
+const frameCache = new Map<string, any>();
+const FRAME_CACHE_SIZE = 30;
+
+// One scan at a time: each needs up to a few hundred MB while it is being read.
+let queue: Promise<unknown> = Promise.resolve();
+function inTurn<T>(job: () => Promise<T>): Promise<T> {
+  const result = queue.then(job);
+  queue = result.catch(() => {});
+  return result;
+}
+
+// Step 2: one finished frame.
+app.post('/api/radar/frame', async (req, res) => {
+  const { scan, role: requestedRole } = req.body ?? {};
+  const match = typeof scan === 'string' ? SCAN_KEY.exec(scan) : null;
+  if (!match) return res.status(400).json({ error: 'Valid scan required' });
+  const role: AnalysisRole = requestedRole === 'latest' || requestedRole === 'earlier' ? requestedRole : null;
+  const cacheKey = `${scan} ${role}`;
+
+  try {
+    const frame = await inTurn(async () => {
+      if (res.destroyed) return null; // the visitor left or started another search
+      if (frameCache.has(cacheKey)) return frameCache.get(cacheKey);
+
+      const { coords } = await findStation(match[1]);
+      const result = await processNexradFile(scan, coords[0], coords[1], role);
+      frameCache.set(cacheKey, result);
+      if (frameCache.size > FRAME_CACHE_SIZE) frameCache.delete(frameCache.keys().next().value!);
+      return result;
+    });
+    if (!res.destroyed) res.json({ frame });
   } catch (error: any) {
     console.error('[ERROR] Processing failed:', error.message);
-    if (!res.headersSent) {
-      res.status(500).json({ error: error.message });
-    }
+    if (!res.headersSent && !res.destroyed) res.status(500).json({ error: 'This radar scan could not be read.' });
   }
 });
 

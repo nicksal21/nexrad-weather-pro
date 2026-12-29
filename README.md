@@ -38,6 +38,6 @@ For the background map, set `VITE_CARTO_KEY` to a free key from [CARTO](https://
 
 **Important:** Do not use `npx tsx server.ts` as the start command — it skips the heap limit and production defaults from `npm start`.
 
-Low-memory mode (smaller images, 3 frames instead of 10) turns on by itself on Render and on Google Cloud Run, which hosts the AI Studio version. Local runs use full quality.
+Low-memory mode (smaller images) turns on by itself on Render and on Google Cloud Run, which hosts the AI Studio version. Local runs use full quality.
 
 You can force low-memory mode locally for testing with `RADAR_LOW_MEMORY=true npm run dev`.

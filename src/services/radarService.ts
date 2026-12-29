@@ -20,7 +20,7 @@ export interface RadarFrame {
   spectralWidth: string;
   reflectivityMap?: string;
   velocityMap?: string;
-  summary: SweepSummary;
+  summary: SweepSummary | null;
   bounds: [[number, number], [number, number]];
   elevation: number;
   timestamp: string;
@@ -33,17 +33,32 @@ export interface RadarData {
   stationCoords: [number, number];
 }
 
-export const getNearestStation = async (lat: number, lon: number, query?: string) => {
-  const url = query 
-    ? `/api/radar/station?lat=${lat}&lon=${lon}&query=${encodeURIComponent(query)}`
-    : `/api/radar/station?lat=${lat}&lon=${lon}`;
-  const response = await axios.get(url);
+export const getNearestStation = async (lat: number, lon: number, signal: AbortSignal) => {
+  const response = await axios.get(`/api/radar/station?lat=${lat}&lon=${lon}`, { signal });
   return response.data;
 };
 
-export const processRadarData = async (stationId: string) => {
-  const response = await axios.post('/api/radar/process', { stationId }, { timeout: 120000 });
+export interface ScanList {
+  stationId: string;
+  stationName: string;
+  stationCoords: [number, number];
+  scans: string[];
+  maxFrames: number;
+}
+
+export const listRadarScans = async (stationId: string, signal: AbortSignal): Promise<ScanList> => {
+  const response = await axios.post('/api/radar/scans', { stationId }, { signal, timeout: 60000 });
   return response.data;
+};
+
+// Returns null for a scan that holds nothing to draw.
+export const loadRadarFrame = async (
+  scan: string,
+  role: 'latest' | 'earlier' | null,
+  signal: AbortSignal
+): Promise<RadarFrame | null> => {
+  const response = await axios.post('/api/radar/frame', { scan, role }, { signal, timeout: 120000 });
+  return response.data.frame;
 };
 
 const geminiHeaders = () => {
@@ -57,18 +72,18 @@ export interface GeocodeResult {
   resolvedName: string;
 }
 
-export const geocodeLocation = async (location: string): Promise<GeocodeResult> => {
-  const response = await axios.post('/api/geocode', { location }, { headers: geminiHeaders() });
+export const geocodeLocation = async (location: string, signal: AbortSignal): Promise<GeocodeResult> => {
+  const response = await axios.post('/api/geocode', { location }, { headers: geminiHeaders(), signal });
   return response.data;
 };
 
 export const analyzeRadarData = async (
   radar: RadarData,
-  userLocation: { name: string; lat: number; lon: number } | null
+  userLocation: { name: string; lat: number; lon: number } | null,
+  signal: AbortSignal
 ): Promise<string> => {
-  // The first and latest frames, so the analysis can compare them for movement.
-  const { frames } = radar;
-  const chosen = frames.length > 1 ? [frames[0], frames[frames.length - 1]] : frames;
+  // The latest frame, plus an earlier one to compare for movement.
+  const chosen = radar.frames.filter((frame) => frame.reflectivityMap);
   const payload = {
     stationId: radar.stationId,
     userLocation,
@@ -80,6 +95,6 @@ export const analyzeRadarData = async (
       summary,
     })),
   };
-  const response = await axios.post('/api/radar/analyze', payload, { headers: geminiHeaders(), timeout: 120000 });
+  const response = await axios.post('/api/radar/analyze', payload, { headers: geminiHeaders(), signal, timeout: 120000 });
   return response.data.analysis;
 };
